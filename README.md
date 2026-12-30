@@ -119,6 +119,10 @@ to display a detailed documentation.
 
 ## Targeted Subset And Current Limitations
 
+This fork has an opt-in [direct Rust thread extraction example](examples/direct-counter/README.md)
+for two closures sharing one `Arc<Mutex<u64>>`. The example includes a Lean proof
+of the final value and describes the precise supported fragment.
+
 Aeneas currently functionalizes a subset of safe Rust, and we are in the process
 of extending the functional model with reasoning based on separation logic to
 support unsafe code and concurrent code.
