@@ -26,6 +26,7 @@ mkdir -p "$out/Aeneas/Concurrent"
 charon rustc --preset=aeneas --no-dedup-serialized-ast --dest-file="$out/direct.llbc" -- --crate-type lib --edition 2021 examples/direct-counter/direct.rs
 src/_build/default/main.exe -backend lean -concurrent counter "$out/direct.llbc" -dest "$out/Aeneas/Concurrent"
 python3 -B src/concurrent/source.py "$out/direct.llbc" counter > "$out/Aeneas/Concurrent/Source.lean"
+python3 -B src/concurrent/places.py "$out/direct.llbc" counter > "$out/Aeneas/Concurrent/Places.lean"
 ```
 
 [Concurrent.ml](../../src/Concurrent.ml) runs before sequential simplification.
@@ -96,43 +97,103 @@ are a subset of unjoined workers, so both joins imply the parent reads two.
 both acquisition orders. `progress` rules out a stuck unfinished state.
 The proof has no schedule depth bound. A scheduler can still starve a thread.
 
-The trusted boundary includes Rust and Charon, the new LLBC pass, Aeneas
-translation and the standard library contracts for sharing, exclusive locking,
-visibility on guard drop, spawn and join. The correspondence between LLBC
-and the Lean relation is not itself proved. The model assumes successful
-allocation and thread creation, unpoisoned locks and normal returns.
+## A2. Checking a translation
 
-The accepted fragment is a zero-argument u64 function with a literal initializer,
-two straight-line spawns sharing one allocation, one guarded checked addition
-by a u64 literal per closure, two unwrapped joins and a final protected read.
-Either join order is supported. The pass depends on the pinned Charon schema.
-Loops, arbitrary closures, helpers, extra allocations, multiple critical sections,
-early reads, unwind paths and weak-memory atomics are outside this fragment.
+After the build above, check the standalone source in a fresh directory.
 
+```sh
+(cd backends/lean && lake env python3 -B ../../examples/direct-counter/certify.py ../../examples/direct-counter/direct.rs)
+```
 
-## Proof coverage
+The driver requires a top-level function named counter. It writes new modules
+in an isolated directory, then compiles [Validate.lean](Validate.lean) against
+those modules. It never takes the example correctness theorem as a premise.
+For example, changing the first increment to three still yields a valid
+translation. The theorem that the result is two then fails.
 
-[CheckedDirect](../../backends/lean/Aeneas/Concurrent/CheckedDirect.lean)
-links the two-worker output to a separately imported, normalized list of
-source effects. Lean checks the certificate, proves forward simulation of
-normal prefixes, preserves the addition result and constructs a completed
-source run. Importing raw LLBC, resolving captures, classifying effects and
-library semantics are trusted. In particular the Python reader resolves the
-one supported allocation before emitting lock 0. A second allocation is
-rejected. Unwinding, poisoning and exceptional control flow are excluded.
+* The native compiler emits [Witness](../../backends/lean/Aeneas/Concurrent/Witness.lean)
+  containing the initializer, both addends, join order and an equality with
+  the generated target functions. Lean checks that equality by reduction.
+* [places.py](../../src/concurrent/places.py) independently imports structured
+  Charon statements including local numbers, field and dereference projections,
+  closure type IDs, captures, handle moves, guard accesses and conditional
+  cleanup sequences. Its input precedes optimization. It shares Charon naming
+  helpers with the prototype. It does not call the prototype lowering pass.
+* [Layout](../../backends/lean/Aeneas/Concurrent/Layout.lean) checks the
+  complete three-block register layout including the exceptional edges.
+  The two closures must have distinct keys. Unknown effects, missing stores,
+  wrong guard drops, altered cleanup, swapped captures, missing joins and
+  incompatible initial values fail validation. A different compiler layout
+  can require a new proof even when the program is equivalent.
+* [CheckedDirect](../../backends/lean/Aeneas/Concurrent/CheckedDirect.lean)
+  derives the protected value from the validated blocks and proves a complete
+  source execution exists. Normal prefixes simulate Joined.Reach. A separate
+  per-thread event plan retains normal observations, resume and double-fault
+  termination. Local moves do not emit events. The exceptional trace theorem
+  preserves cleanup plans and overapproximates which calls can fail. It does
+  not compute Rust destructor effects or prove recovery after an unwind.
 
-[Many](../../backends/lean/Aeneas/Concurrent/Many.lean) proves counting by
-induction under the u64 bound. The repeated-increment theorem assumes a
-schedule containing k releases per worker. Independent counts assume two
-valid schedule projections. Lock order is a hypothesis of the no-cycle
-theorem. These extensions and the noncommuting pair are model results.
-The native compiler still rejects loops, helper calls and nested locks.
+The checked fragment has two straight-line closures on one shared allocation
+with literal u64 additions and a final protected read. The native pass
+accepts additional programs, including larger static groups and inline
+guards. Passing extraction alone gives no layout certificate. The trusted
+boundary includes rustc, Charon, the JSON reader and its type and name
+resolution, the semantics of the supported operations, and the standard
+library contracts. The proofs start from the imported blocks. They do not
+establish a semantics for arbitrary Rust or arbitrary LLBC control flow.
 
-[Channel](../../backends/lean/Aeneas/Concurrent/Channel.lean) proves ticket
-conservation and capacity for all modeled executions. Queue insertion and
-front removal linearize under the queue mutex. The Rust example emits a
-Lean proof trace for one run including backpressure, rejection after close,
-cancellation and completion. Disconnect is a separate model fixture.
-This trace relies on honest instrumentation. It does not establish source
-refinement of the pool. Progress would require scheduling, live consumers,
-successful processing and a way to retry lost work or undelivered replies.
+## A3. Multiple workers and independent locks
+
+[Ownership](../../backends/lean/Aeneas/Concurrent/Ownership.lean) imports
+the Aeneas translation of [increments.rs](../ownership/increments.rs).
+The loop invariant keeps the current value plus remaining iterations
+constant. The remaining iterations strictly decrease. The Rust helper
+checks capacity before writing and the rank test requires strict increase.
+A rank prevents cycles only if every wait follows that discipline.
+
+Group.Run models finite interleaved spawn, acquisition, publication and
+successful join. Each worker captures one allocation and executes its loop
+under one guard. Machine.Step additionally covers poison, unwind before
+the store and failed joins. The thread map keeps consumed handles terminal.
+The allocation map gives exclusive ownership and a frame rule for other
+cells. These finite maps suffice here because each worker holds at most one
+guard during updates and no heap-shaped payloads cross the boundary.
+
+For each allocation the protected value plus outstanding increments equals
+its target. Group.all_joined discharges the pending list from the empty
+handle list. Group.feasible constructs a successful schedule for any group
+within bounds, including the empty group. An allocation with n workers each
+performing k increments therefore finishes at x + n × k. The six workers
+in [main.rs](../ownership/main.rs) give 17 and 32. The Rust thread creation
+and lock adapter implement the modeled protocol by convention. Only the
+helper, arithmetic loop and admission checks are extracted here. The native
+counter pass does not translate arbitrary thread creation loops.
+
+## A4. Bounded worker pool
+
+[PoolProof](../../backends/lean/Aeneas/Concurrent/PoolProof.lean) proves
+refinement of [core_queue.rs](../bounded-pool/core_queue.rs) operations to
+[Channel](../../backends/lean/Aeneas/Concurrent/Channel.lean) for all
+interleavings in QueueProof.Run. The implementation has two queued slots.
+The abstract conservation theorem also works for other capacities.
+A send and a take linearize when the corresponding state is installed
+under the queue mutex. Jobs move by value to a receiver. The proof allows
+any receiver to finish next. Unique accepted jobs imply unique replies.
+The proof distinguishes cancellation after dequeue, disconnect abandoning
+queued jobs, and loss of a reply after completion. Closing permits draining.
+
+[pool.rs](../bounded-pool/pool.rs) runs two real consumers and synchronizes
+them after both dequeues. The adapter must hold the mutex during transitions,
+pass the owned ticket exactly once to finish, and send only the returned
+reply. The proofs cover the extracted transition functions under these
+contracts. They do not verify OS scheduling, the mutex implementation,
+the barrier or the entire Rust harness. Eventual delivery would require
+fair scheduling, available workers, successful execution, recovery and
+retried delivery. No switch to a new Verifold runtime is implied.
+
+The bounded-pool check regenerates both Rust cores, compares the generated
+Lean files, runs both examples 100 times, tests poison after unwind and
+compiles two negative Rust mutations. One changes the increment and one
+returns the second queued ticket first. Both must break Lean proofs.
+Use `examples/direct-counter/cores.sh --regenerate` only when updating
+the checked-in generated core modules intentionally.

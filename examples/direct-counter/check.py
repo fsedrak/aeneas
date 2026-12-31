@@ -39,6 +39,11 @@ def extract(tmp, source, reject=None):
         if reject:
             return
         if source == SOURCE:
+            places = run(sys.executable, "-B", DRIVER.with_name("places.py"), raw, "counter")
+            if places != (BACKEND / MODULE / "Places.lean").read_text():
+                raise RuntimeError("LLBC places or unwind edges changed")
+            if (tmp / MODULE / "Witness.lean").read_bytes() != (BACKEND / MODULE / "Witness.lean").read_bytes():
+                raise RuntimeError("native witness changed")
             independent = run(sys.executable, "-B", DRIVER.with_name("source.py"), raw, "counter")
             if independent != (BACKEND / MODULE / "Source.lean").read_text():
                 raise RuntimeError("independent source import drift")
@@ -52,7 +57,8 @@ def extract(tmp, source, reject=None):
 def compile_generated(tmp):
     # Shadow just the generated modules. Leave Lake's original cache untouched.
     lib = BACKEND / ".lake/build/lib/lean"
-    for pattern in ("Aeneas.*", "Aeneas/*", "Aeneas/Concurrent/Joined.*", "Aeneas/Concurrent/Many.*"):
+    for pattern in ("Aeneas.*", "Aeneas/*", "Aeneas/Concurrent/Joined.*", "Aeneas/Concurrent/Many.*",
+                    "Aeneas/Concurrent/Certificate.*", "Aeneas/Concurrent/Layout.*"):
         for path in lib.glob(pattern):
             dst = tmp / path.relative_to(lib)
             if not dst.exists():
@@ -63,6 +69,17 @@ def compile_generated(tmp):
         run("lean", "-o", MODULE / (name + ".olean"), MODULE / (name + ".lean"),
             cwd=tmp, env=env)
     return env
+
+
+def certify(tmp):
+    """Validate one fresh extraction, with no dependency on the example theorem."""
+    env = compile_generated(tmp)
+    places = run(sys.executable, "-B", DRIVER.with_name("places.py"), tmp / "direct.llbc", "counter")
+    (tmp / MODULE / "Places.lean").write_text(places)
+    for name in ("Witness", "Places"):
+        run("lean", "-o", MODULE / (name + ".olean"), MODULE / (name + ".lean"),
+            cwd=tmp, env=env)
+    run("lean", "-DwarningAsError=true", HERE / "Validate.lean", cwd=tmp, env=env)
 
 
 def mutation_proof(tmp):
@@ -88,6 +105,26 @@ def check(tmp):
     audit.write_text("""import Aeneas.Concurrent.CheckedDirect
 import Aeneas.Concurrent.Many
 import Aeneas.Concurrent.Channel
+import Aeneas.Concurrent.PoolProof
+import Aeneas.Concurrent.Ownership
+#print axioms direct.from_places
+#print axioms direct.raw_completed
+#print axioms direct.trace
+#print axioms Aeneas.Concurrent.Machine.Group.all_joined
+#print axioms Aeneas.Concurrent.Machine.Group.feasible
+#print axioms Aeneas.Concurrent.Machine.Group.operational
+#print axioms Aeneas.Concurrent.two_results
+#print axioms Aeneas.Concurrent.ordered_no_cycle
+#print axioms Aeneas.Concurrent.fits_spec
+#print axioms Aeneas.Concurrent.QueueProof.no_duplicate
+#print axioms Aeneas.Concurrent.QueueProof.example_run
+#print axioms Aeneas.Concurrent.QueueProof.fifo_history
+#print axioms Aeneas.Concurrent.QueueProof.sender_lost
+#print axioms Aeneas.Concurrent.QueueProof.lost_after_completion
+#print axioms Aeneas.Concurrent.total
+#print axioms Aeneas.Concurrent.executes
+#print axioms Aeneas.Concurrent.Machine.mutation
+#print axioms Aeneas.Concurrent.QueueProof.authentic
 #print axioms direct.checked_counter
 #print axioms direct.completed
 #print axioms Aeneas.Concurrent.independent_counts
@@ -138,6 +175,12 @@ import Aeneas.Concurrent.Channel
         raise RuntimeError("join order lost")
     print("Reversed join order preserved.")
     if os.environ.get("AENEAS_NATIVE"):
+        for name, body in [
+                ("unchecked wrap", "*guard = (*guard).wrapping_add(1);"),
+                ("panic", 'panic!("hidden");'),
+                ("recursive lock", "let _again = a.lock().unwrap(); *guard += 1;")]:
+            extract(tmp, SOURCE.replace("*guard += 1;", body, 1), reject="concurrent LLBC")
+            print("Rejected", name)
         many = SOURCE.replace("    first.join()", """    let c = Arc::clone(&cell);
     let third = thread::spawn(move || {
         let mut guard = c.lock().unwrap();
@@ -164,6 +207,9 @@ mod thread {
 }
 """), reject="concurrent LLBC")
     extract(tmp, SOURCE.replace("*guard += 1;", "*guard += 3;", 1))
+    if os.environ.get("AENEAS_NATIVE"):
+        certify(tmp)
+        print("The unequal increments pass translation validation.")
     mutation_proof(tmp)
     print("Changing just the first Rust closure to += 3 breaks the Lean proof.")
 
