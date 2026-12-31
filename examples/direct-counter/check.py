@@ -26,16 +26,33 @@ def run(*args, cwd=HERE, reject=None, env=None):
 
 
 def extract(tmp, source, reject=None):
+    native = ROOT / "src/_build/default/main.exe"
+    if os.environ.get("AENEAS_NATIVE"):
+        rust = tmp / "direct.rs"
+        rust.write_text(source)
+        raw = tmp / "direct.llbc"
+        run("charon", "rustc", "--preset=aeneas", "--no-dedup-serialized-ast",
+            f"--dest-file={raw}", "--", "--crate-type", "lib", "--edition", "2021",
+            rust.name, cwd=tmp)
+        run(native, "-backend", "lean", "-concurrent", "counter", raw, "-dest",
+            tmp / MODULE, cwd=tmp, reject="concurrent LLBC" if reject else None)
+        if reject:
+            return
+        if source == SOURCE:
+            independent = run(sys.executable, "-B", DRIVER.with_name("source.py"), raw, "counter")
+            if independent != (BACKEND / MODULE / "Source.lean").read_text():
+                raise RuntimeError("independent source import drift")
+        return
     rust = tmp / "direct.rs"
     rust.write_text(source)
     run(sys.executable, DRIVER, rust, "--entry", "counter", "--dest", tmp / MODULE,
         reject=reject)
 
 
-def mutation_proof(tmp):
+def compile_generated(tmp):
     # Shadow just the generated modules. Leave Lake's original cache untouched.
     lib = BACKEND / ".lake/build/lib/lean"
-    for pattern in ("Aeneas.*", "Aeneas/*", "Aeneas/Concurrent/Joined.*"):
+    for pattern in ("Aeneas.*", "Aeneas/*", "Aeneas/Concurrent/Joined.*", "Aeneas/Concurrent/Many.*"):
         for path in lib.glob(pattern):
             dst = tmp / path.relative_to(lib)
             if not dst.exists():
@@ -45,6 +62,11 @@ def mutation_proof(tmp):
     for name in ("Sections", "Direct"):
         run("lean", "-o", MODULE / (name + ".olean"), MODULE / (name + ".lean"),
             cwd=tmp, env=env)
+    return env
+
+
+def mutation_proof(tmp):
+    env = compile_generated(tmp)
     failure = run("lean", BACKEND / MODULE / "DirectProof.lean", cwd=tmp, env=env,
                   reject="unsolved goals")
     if "+ 3" not in failure or "+ 1" not in failure:
@@ -58,12 +80,21 @@ def check(tmp):
     print(run(tmp / "native"))
     extract(tmp, SOURCE)
     for name in ("Sections.lean", "Direct.lean"):
-        if (tmp / MODULE / name).read_bytes() != (BACKEND / MODULE / name).read_bytes():
+        if (tmp / MODULE / name).read_bytes().splitlines()[1:] != (BACKEND / MODULE / name).read_bytes().splitlines()[1:]:
             raise RuntimeError(f"regenerate {name} from direct.rs")
     print("Re-extraction matches both checked-in modules.")
 
     audit = tmp / "Audit.lean"
-    audit.write_text("""import Aeneas.Concurrent.DirectProof
+    audit.write_text("""import Aeneas.Concurrent.CheckedDirect
+import Aeneas.Concurrent.Many
+import Aeneas.Concurrent.Channel
+#print axioms direct.checked_counter
+#print axioms direct.completed
+#print axioms Aeneas.Concurrent.independent_counts
+#print axioms Aeneas.Concurrent.order_matters
+#print axioms Aeneas.Concurrent.Pool.no_invented_reply
+#print axioms Aeneas.Concurrent.Many.counter
+#print axioms Aeneas.Concurrent.Pool.conserved
 #print axioms direct.two_thread_counter
 #print axioms direct.guard_safe
 #print axioms direct.either_order
@@ -106,6 +137,32 @@ def check(tmp):
     if "joinRightFirst := true" not in (tmp / MODULE / "Direct.lean").read_text():
         raise RuntimeError("join order lost")
     print("Reversed join order preserved.")
+    if os.environ.get("AENEAS_NATIVE"):
+        many = SOURCE.replace("    first.join()", """    let c = Arc::clone(&cell);
+    let third = thread::spawn(move || {
+        let mut guard = c.lock().unwrap();
+        *guard += 1;
+    });
+    third.join().unwrap();
+    first.join()""")
+        extract(tmp, many)
+        if "joins := [2, 0, 1]" not in (tmp / MODULE / "Direct.lean").read_text():
+            raise RuntimeError("three-worker order lost")
+        if "def worker2" not in (tmp / MODULE / "Sections.lean").read_text():
+            raise RuntimeError("third worker lost")
+        env = compile_generated(tmp)
+        run("lean", HERE / "Three.lean", cwd=tmp, env=env)
+        print("Three static workers extracted and proved.")
+        extract(tmp, SOURCE.replace("cell", "shared_total").replace("guard", "held"))
+        (tmp / "implementation.rs").write_text(SOURCE)
+        extract(tmp, 'include!("implementation.rs");')
+        extract(tmp, SOURCE.replace("use std::thread;", """
+mod thread {
+    pub fn spawn(f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(f)
+    }
+}
+"""), reject="concurrent LLBC")
     extract(tmp, SOURCE.replace("*guard += 1;", "*guard += 3;", 1))
     mutation_proof(tmp)
     print("Changing just the first Rust closure to += 3 breaks the Lean proof.")

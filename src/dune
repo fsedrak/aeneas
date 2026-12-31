@@ -44,6 +44,7 @@
   BorrowCheck
   Collections
   Config
+  Concurrent
   ConstStrings
   Contexts
   ContextsBase

@@ -73,8 +73,12 @@ let () =
   let set_max_heartbeats = ref false in
   let set_max_recdepth = ref false in
 
+  let concurrent = ref "" in
   let spec_ls =
     [
+      ( "-concurrent",
+        Arg.Set_string concurrent,
+        " Extract a joined Arc/Mutex entry (Lean)" );
       ( "-version",
         Arg.Unit
           (fun () ->
@@ -752,6 +756,24 @@ let () =
               @ trait_impls)));
         ());
 
+      let m, join =
+        if !concurrent = "" then (m, None)
+        else (
+          if
+            !opt_backend <> Some Lean || !split_files || !subdir <> None
+            || !borrow_check
+          then
+            fail_with_error_no_doc "Use -concurrent with a single Lean module";
+          try
+            let crate, order = Concurrent.project m !concurrent in
+            (crate, Some order)
+          with Concurrent.Unsupported msg -> fail_with_error_no_doc msg)
+      in
+      let filename =
+        match join with
+        | None -> filename
+        | Some _ -> "sections.llbc"
+      in
       (* Apply the pre-passes *)
       let m = Aeneas.PrePasses.apply_passes m in
 
@@ -773,6 +795,8 @@ let () =
           false)
       in
 
+      if not has_errors then
+        Option.iter (Concurrent.write_model dest_dir !concurrent) join;
       (* Print a warning if we had to extract opaque definitions and the option
          [-split-file] is not on *)
       if !extracted_opaque && not !split_files then

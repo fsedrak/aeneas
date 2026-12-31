@@ -6,7 +6,36 @@ the guarded value and joins both handles before reading the result. It uses
 the Rust standard library directly. No Rust instruction streams, interpreter,
 macros or verification annotations are required.
 
-## Reproduce
+## Native extraction
+
+Use the OCaml environment for this checkout and the Charon revision in
+`charon-pin`. Build the executable and run the native regression suite from
+the repository root. The commands below also check the bounded pool example.
+
+```sh
+(cd src && dune build main.exe)
+AENEAS_NATIVE=1 examples/direct-counter/check.sh
+examples/bounded-pool/check.sh
+```
+
+To inspect the generated modules in isolation, run the following commands.
+
+```sh
+out=$(mktemp -d)
+mkdir -p "$out/Aeneas/Concurrent"
+charon rustc --preset=aeneas --no-dedup-serialized-ast --dest-file="$out/direct.llbc" -- --crate-type lib --edition 2021 examples/direct-counter/direct.rs
+src/_build/default/main.exe -backend lean -concurrent counter "$out/direct.llbc" -dest "$out/Aeneas/Concurrent"
+python3 -B src/concurrent/source.py "$out/direct.llbc" counter > "$out/Aeneas/Concurrent/Source.lean"
+```
+
+[Concurrent.ml](../../src/Concurrent.ml) runs before sequential simplification.
+It accepts a nonempty static group of spawns with one addition each on the
+same mutex. Groups of two use Joined. Other sizes use Many, whose completed
+executions are permutations of joined critical sections. Three.lean is tested
+against freshly generated code with three workers and reversed first join.
+The original driver remains available for comparison.
+
+## Prototype reproduction
 
 Use Python 3.9+, rustc, rustfmt, and the matching Charon and Aeneas executables
 on PATH. The tested [Aeneas release](https://github.com/AeneasVerif/aeneas/releases/tag/nightly-2026.12.30-f06cd91)
@@ -20,7 +49,7 @@ dependencies installed.
 ```
 
 The check builds the proof, runs the real Rust program 100 times, regenerates
-both modules in a temporary directory, verifies byte-for-byte agreement and
+both modules in a temporary directory, compares all lines after the generator banner and
 audits theorem dependencies. It tests rejected programs and confirms that
 changing only the first closure to `+= 3` breaks the proof in an isolated
 Lean build.
@@ -37,7 +66,7 @@ The driver writes `Sections.lean` and `Direct.lean`. Use a separate destination
 for experiments. The usual sequential Aeneas command alone does not retain
 the shared write through the dropped guard.
 
-## What gets extracted
+## What the prototype extracts
 
 1. Charon emits structured LLBC with the Aeneas preset and unshared JSON nodes.
 2. [The concurrent pass](../../src/concurrent/extract.py) follows the allocation,
@@ -79,3 +108,31 @@ by a u64 literal per closure, two unwrapped joins and a final protected read.
 Either join order is supported. The pass depends on the pinned Charon schema.
 Loops, arbitrary closures, helpers, extra allocations, multiple critical sections,
 early reads, unwind paths and weak-memory atomics are outside this fragment.
+
+
+## Proof coverage
+
+[CheckedDirect](../../backends/lean/Aeneas/Concurrent/CheckedDirect.lean)
+links the two-worker output to a separately imported, normalized list of
+source effects. Lean checks the certificate, proves forward simulation of
+normal prefixes, preserves the addition result and constructs a completed
+source run. Importing raw LLBC, resolving captures, classifying effects and
+library semantics are trusted. In particular the Python reader resolves the
+one supported allocation before emitting lock 0. A second allocation is
+rejected. Unwinding, poisoning and exceptional control flow are excluded.
+
+[Many](../../backends/lean/Aeneas/Concurrent/Many.lean) proves counting by
+induction under the u64 bound. The repeated-increment theorem assumes a
+schedule containing k releases per worker. Independent counts assume two
+valid schedule projections. Lock order is a hypothesis of the no-cycle
+theorem. These extensions and the noncommuting pair are model results.
+The native compiler still rejects loops, helper calls and nested locks.
+
+[Channel](../../backends/lean/Aeneas/Concurrent/Channel.lean) proves ticket
+conservation and capacity for all modeled executions. Queue insertion and
+front removal linearize under the queue mutex. The Rust example emits a
+Lean proof trace for one run including backpressure, rejection after close,
+cancellation and completion. Disconnect is a separate model fixture.
+This trace relies on honest instrumentation. It does not establish source
+refinement of the pool. Progress would require scheduling, live consumers,
+successful processing and a way to retry lost work or undelivered replies.
