@@ -45,6 +45,7 @@
   Collections
   Config
   Concurrent
+  ConcurrentPool
   ConstStrings
   Contexts
   ContextsBase

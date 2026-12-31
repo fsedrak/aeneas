@@ -73,9 +73,13 @@ let () =
   let set_max_heartbeats = ref false in
   let set_max_recdepth = ref false in
 
+  let pool = ref false in
   let concurrent = ref "" in
   let spec_ls =
     [
+      ( "-concurrent-pool",
+        Arg.Set pool,
+        " Extract the bounded two-receiver pool to Lean" );
       ( "-concurrent",
         Arg.Set_string concurrent,
         " Extract a joined Arc/Mutex entry (Lean)" );
@@ -756,6 +760,20 @@ let () =
               @ trait_impls)));
         ());
 
+      let m, pool_output =
+        if !pool then (
+          if
+            !opt_backend <> Some Lean || !concurrent <> "" || !borrow_check
+            || !split_files || !subdir <> None
+          then
+            fail_with_error_no_doc
+              "Use -concurrent-pool with a single Lean backend";
+          try
+            let projected, emit = ConcurrentPool.project m in
+            (projected, Some emit)
+          with Concurrent.Unsupported msg -> fail_with_error_no_doc msg)
+        else (m, None)
+      in
       let m, join =
         if !concurrent = "" then (m, None)
         else (
@@ -771,7 +789,7 @@ let () =
       in
       let filename =
         match join with
-        | None -> filename
+        | None -> if !pool then "core_queue.llbc" else filename
         | Some _ -> "sections.llbc"
       in
       (* Apply the pre-passes *)
@@ -795,6 +813,7 @@ let () =
           false)
       in
 
+      if not has_errors then Option.iter (fun emit -> emit dest_dir) pool_output;
       if not has_errors then
         Option.iter (Concurrent.write_model dest_dir !concurrent) join;
       (* Print a warning if we had to extract opaque definitions and the option

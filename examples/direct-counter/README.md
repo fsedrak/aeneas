@@ -182,18 +182,8 @@ any receiver to finish next. Unique accepted jobs imply unique replies.
 The proof distinguishes cancellation after dequeue, disconnect abandoning
 queued jobs, and loss of a reply after completion. Closing permits draining.
 
-[pool.rs](../bounded-pool/pool.rs) runs two real consumers and synchronizes
-them after both dequeues. The adapter must hold the mutex during transitions,
-pass the owned ticket exactly once to finish, and send only the returned
-reply. The proofs cover the extracted transition functions under these
-contracts. They do not verify OS scheduling, the mutex implementation,
-the barrier or the entire Rust harness. Eventual delivery would require
-fair scheduling, available workers, successful execution, recovery and
-retried delivery. No switch to a new Verifold runtime is implied.
-
-The bounded-pool check regenerates both Rust cores, compares the generated
-Lean files, runs both examples 100 times, tests poison after unwind and
-compiles two negative Rust mutations. One changes the increment and one
-returns the second queued ticket first. Both must break Lean proofs.
-Use `examples/direct-counter/cores.sh --regenerate` only when updating
-the checked-in generated core modules intentionally.
+The [full worker pool example](../bounded-pool/README.md) also extracts
+the launcher, Arc captures, guard lifetimes, barrier, join collection and
+cleanup thread. Its Lean proofs connect the two possible reports to these
+queue histories under the stated library and import assumptions. The
+example includes commands, expected outputs, failure tests and mutations.

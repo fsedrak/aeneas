@@ -36,16 +36,27 @@ impl Pool {
     }
 }
 
-fn main() {
+type Reply = (Option<Job>, Option<Job>);
+
+struct Report {
+    admissions: [Option<Job>; 4],
+    replies: Vec<Reply>,
+    drained: Option<Job>,
+    overflow: Option<Job>,
+    abandoned: Queue<Job>,
+    lost: Reply,
+}
+
+fn run_pool() -> Report {
     let mut q = Pool {
         queue: Queue::Empty,
         closed: false,
     };
-    assert_eq!(q.send(Job(41)), None);
-    assert_eq!(q.send(Job(42)), None);
-    assert_eq!(q.send(Job(43)), Some(Job(43)));
+    let a = q.send(Job(41));
+    let b = q.send(Job(42));
+    let full = q.send(Job(43));
     q.closed = true;
-    assert_eq!(q.send(Job(44)), Some(Job(44)));
+    let closed = q.send(Job(44));
     let pool = Arc::new(Mutex::new(q));
     let both = Arc::new(Barrier::new(2));
     let mut handles = Vec::new();
@@ -61,17 +72,34 @@ fn main() {
         }));
     }
     let replies: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert!(replies.contains(&(Some(Job(42)), None)));
-    assert!(replies.contains(&(None, Some(Job(41)))));
-    assert_eq!(pool.lock().unwrap().take(), None);
+    let drained = pool.lock().unwrap().take();
     let mut lost = Pool {
         queue: Queue::Empty,
         closed: false,
     };
-    assert_eq!(lost.send(Job(55)), None);
+    let overflow = lost.send(Job(55));
     let abandoned = thread::spawn(move || lost.disconnect()).join().unwrap();
-    assert!(matches!(abandoned, Queue::One(Job(55))));
-    let (completed, abandoned) = finish(Some(Job(77)), false);
-    assert_eq!(abandoned, None);
-    assert_eq!(deliver(completed, true), None);
+    let (completed, discarded) = finish(Some(Job(77)), false);
+    Report {
+        admissions: [a, b, full, closed],
+        replies,
+        drained,
+        overflow,
+        abandoned,
+        lost: (deliver(completed, true), discarded),
+    }
 }
+
+fn main() {
+    let r = run_pool();
+    assert_eq!(r.admissions, [None, None, Some(Job(43)), Some(Job(44))]);
+    assert!(r.replies.contains(&(Some(Job(42)), None)));
+    assert!(r.replies.contains(&(None, Some(Job(41)))));
+    assert_eq!(r.drained, None);
+    assert_eq!(r.overflow, None);
+    assert!(matches!(r.abandoned, Queue::One(Job(55))));
+    assert_eq!(r.lost, (None, None));
+}
+
+#[cfg(test)]
+mod tests;
