@@ -1,5 +1,7 @@
 # Verifying the bounded Rust pool
 
+For runtime worker counts and queue capacities, see the [dynamic pool](../dynamic-pool).
+
 [run_pool](pool.rs) is the extraction entry. It returns a report so the
 Rust assertions in main and the independent Lean specification can check
 the same observations. No Rust interpreter or verification annotations are

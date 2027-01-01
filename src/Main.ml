@@ -77,9 +77,7 @@ let () =
   let concurrent = ref "" in
   let spec_ls =
     [
-      ( "-concurrent-pool",
-        Arg.Set pool,
-        " Extract the bounded two-receiver pool to Lean" );
+      ("-concurrent-pool", Arg.Set pool, " Extract a bounded pool to Lean");
       ( "-concurrent",
         Arg.Set_string concurrent,
         " Extract a joined Arc/Mutex entry (Lean)" );
@@ -769,7 +767,10 @@ let () =
             fail_with_error_no_doc
               "Use -concurrent-pool with a single Lean backend";
           try
-            let projected, emit = ConcurrentPool.project m in
+            let projected, emit =
+              if BatchPool.applies m then BatchPool.project m
+              else ConcurrentPool.project m
+            in
             (projected, Some emit)
           with Concurrent.Unsupported msg -> fail_with_error_no_doc msg)
         else (m, None)
@@ -789,7 +790,7 @@ let () =
       in
       let filename =
         match join with
-        | None -> if !pool then "core_queue.llbc" else filename
+        | None -> if !pool then m.name ^ ".llbc" else filename
         | Some _ -> "sections.llbc"
       in
       (* Apply the pre-passes *)

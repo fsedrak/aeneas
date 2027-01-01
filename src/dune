@@ -46,6 +46,7 @@
   Config
   Concurrent
   ConcurrentPool
+  BatchPool
   ConstStrings
   Contexts
   ContextsBase
