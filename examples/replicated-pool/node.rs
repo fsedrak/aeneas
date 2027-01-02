@@ -1,13 +1,13 @@
 //! Three durable voters, one candidate loop per process. The TCP peer
 //! network and client endpoint must be trusted and isolated.
 use crate::durable::{self, Record};
+use crate::port::{receive, transmit};
 use crate::storage::{read_terms, Store, ENTRY, MAX};
-use crate::{framing, wire};
+use crate::{adapters, framing, wire};
 use crate::{prefer, quorum, vote};
 use std::{
     collections::BTreeMap,
-    env, fs,
-    io::{self, Read, Write},
+    env, fs, io,
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{mpsc, Arc, Mutex},
@@ -101,77 +101,6 @@ fn respond(state: &Shared, op: u8, b: u64, log: &[u8]) -> Response {
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
-}
-// Exactly one frame per direction. A partial read, timeout or oversized
-// prefix never releases its accumulator to the parser.
-struct Reader<'a> {
-    stream: &'a mut TcpStream,
-    limit: usize,
-    bytes: Vec<u8>,
-    buf: [u8; 8192],
-    len: usize,
-    eof: bool,
-    error: Option<io::Error>,
-    frame: Option<Vec<u8>>,
-}
-fn read_chunk(c: &mut Reader) -> bool {
-    match c.stream.read(&mut c.buf) {
-        Ok(0) => {
-            c.eof = true;
-            false
-        }
-        Ok(n) => {
-            c.len = n;
-            true
-        }
-        Err(e) => {
-            c.error = Some(e);
-            false
-        }
-    }
-}
-fn add_chunk(c: &mut Reader) -> bool {
-    framing::feed(&mut c.bytes, &c.buf[..c.len], c.limit)
-}
-fn drain_stream(c: &mut Reader) {
-    while read_chunk(c) {
-        if !add_chunk(c) {
-            break;
-        }
-    }
-}
-fn at_eof(c: &mut Reader) -> bool {
-    c.eof
-}
-fn release_frame(c: &mut Reader) {
-    c.frame = Some(std::mem::take(&mut c.bytes));
-}
-fn read_frame(c: &mut Reader) {
-    drain_stream(c);
-    if at_eof(c) {
-        release_frame(c);
-    }
-}
-fn receive(s: &mut TcpStream, limit: usize) -> io::Result<Vec<u8>> {
-    let mut r = Reader {
-        stream: s,
-        limit,
-        bytes: Vec::new(),
-        buf: [0; 8192],
-        len: 0,
-        eof: false,
-        error: None,
-        frame: None,
-    };
-    read_frame(&mut r);
-    match r.frame {
-        Some(data) => Ok(data),
-        None => Err(r.error.unwrap_or_else(invalid)),
-    }
-}
-fn transmit(s: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
-    s.write_all(bytes)?;
-    s.shutdown(std::net::Shutdown::Write)
 }
 fn valid_body(body: &[u8], n: u32) -> bool {
     framing::payload(body, n) && crate::storage::valid_log(body)
@@ -438,7 +367,7 @@ impl Node {
             transact(&mut req);
             req.result
         };
-        let _ = writeln!(s, "{msg}");
+        let _ = transmit(&mut s, format!("{msg}\n").as_bytes());
     }
     fn tick(&mut self) {
         if self.leader.is_none() || self.workers.is_empty() {
@@ -627,7 +556,7 @@ fn receive_udp(w: &mut Worker) -> bool {
     let Ok((n, source)) = w.socket.recv_from(&mut w.buf) else {
         return false;
     };
-    if !w.peers.contains(&source) {
+    if !adapters::datagram(n, w.peers.contains(&source)) {
         return false;
     }
     w.pending = decode(&w.buf[..n], false).map(|req| (source, req));
@@ -865,7 +794,7 @@ fn receive_result(t: &mut Inbox) -> bool {
         return false;
     };
     t.cmd = None;
-    if t.node.workers.contains(&peer) {
+    if adapters::datagram(len, t.node.workers.contains(&peer)) {
         if let Some((id, v, token)) = decode(&buf[..len], true) {
             let cmd = (2, v, token, now(), 0);
             if let Some(&r) = t.node.rows.get(&id) {

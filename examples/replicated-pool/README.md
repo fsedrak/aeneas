@@ -202,11 +202,54 @@ the parsed bytes installed by the transaction, the associated acknowledgment
 and the recovered disk. This theorem assumes a legal, bounded proposal and
 room for both frames. It does not establish network delivery or liveness.
 
+### Partial I/O and failures
+
+[port.rs](port.rs) connects TCP streams and snapshot files to the same
+[adapter loops](adapters.rs). Aeneas translates the latter into
+[Adapters](../../backends/lean/Aeneas/Concurrent/Adapters.lean). The
+distributed backend checks the primitive calls and their result branches
+in LLBC, including the write half-close, EOF latch, publication marker
+and fail-stop check. It lowers the bounded read loop and the five
+conditional storage operations into ReplicaProgram.
+
+[AdapterProof](../../backends/lean/Aeneas/Concurrent/AdapterProof.lean)
+relates finite sequences of device outcomes to the extracted code.
+
+| Outcome | Behavior checked in Lean |
+|---|---|
+| Short write | Emit the reported prefix and offer only the remaining bytes on the next call. |
+| Interrupted read or write | Retry without consuming bytes. |
+| Zero or impossible write count, or hard error | Stop writing. A failed write cannot trigger socket shutdown or snapshot publication. |
+| Failed write half-close | Report failure even if all bytes were written. |
+| Read error or overflow | Discard the partial buffer. Only EOF can release a complete frame. |
+| Short snapshot at EOF | Reject if the recovered length differs from the recorded file length. |
+| Failure at any publication stage | Suppress the reply. A successful rename followed by failed directory sync leaves durability uncertain. |
+| UDP receive | Require a 16-byte datagram from a member. Datagram sends remain best effort. |
+
+For example, a five-byte write with outcomes `2, Interrupted, 1, 2`
+offers slices of lengths 5, 3, 3 and 2. A zero result on the third
+attempt leaves two bytes written and reports failure. A failed send
+does not establish whether the peer has already acted.
+
+`io_prepare` checks preservation of the accepted log during a promise.
+`io_verified` relates the completed accept, including the serialized
+snapshot and associated reply, to all five successful publication
+operations and the existing chosen-log and worker-pool model.
+`failure_atomic` describes the possible restart images and `restart`
+checks exact readback given stable persisted bytes. A failed publication
+panics before a vote can return. The live store must be discarded and
+reopened. The wire protocol and snapshot format are unchanged from v2.
+
 ### Assumptions
 
-The channel model assumes ordered delivery on the intended dedicated
-connection. The adapters must supply the actual read bytes, EOF, socket,
-membership, log serialization and voter state. Identical requests on
+The successful RPC theorems assume finite successful primitive schedules
+in both directions for the supplied channels and ordered delivery on the
+intended dedicated connection. The failure lemmas cover finite error
+traces separately. Unbounded interruptions or stalled peers can prevent
+completion. The OS and standard library supply the actual bytes, counts,
+error kinds, EOF, metadata and socket and file handles. The code that
+selects paths, membership, snapshot serialization and voter state must
+provide the inputs specified by the theorems. Identical requests on
 different connections have identical echoes. An echo provides no protection
 against a malicious peer. The scheduler associates each ballot with its
 unique proposal. The LLBC call checks constrain the adapters but do not
@@ -239,5 +282,9 @@ legal serial orders, with three batches before failover and three after.
 Negative controls include a stale read, a fabricated value and an overwrite.
 `--proof-only` builds the proof, checks [examples](Examples.lean), audits
 axiom dependencies, regenerates Lean from LLBC and runs extraction and proof
-mutations. Run `../durable-pool/check.sh --proof-only` to regenerate and
+mutations. The deterministic I/O tests vary write and read sizes from one
+byte through the full buffer, inject interruptions and failures at every
+offset, and check shutdown and all five publication failures. Mutation
+tests also change primitive result handling, retry behavior, EOF and the
+publication marker. Run `../durable-pool/check.sh --proof-only` to regenerate and
 check the underlying A10 decisions separately.

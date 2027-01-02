@@ -42,7 +42,7 @@ def advance : Stage → Effect → Stage
   | .renamed,.sync_parent => .committed
   | _,_ => .invalid
 
-def writes := (path (fun _ => false) flush).1
+def writes := (path (fun _ => true) flush).1.takeWhile (· != .mark_durable)
 def afterCut (n : Nat) := (writes.take n).foldl advance Stage.old
 
 theorem barriers :

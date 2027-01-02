@@ -39,6 +39,23 @@ let check_calls ?(internal = false) c f expected =
                 when (internal && not fn.item_meta.is_local)
                      || not fn.signature.is_unsafe -> path fn
               | _ -> reject span "unsafe or missing primitive")
+          | FnOpRegular { kind = TraitMethod (tr, id); _ } when not internal
+            -> (
+              match
+                Charon.GAstUtils.TraitDecls.find_opt tr.trait_decl_ref.id
+                  c.trait_decls
+              with
+              | Some decl -> (
+                  match TraitMethodId.Map.find_opt id decl.methods with
+                  | Some m when not m.binder_value.signature.is_unsafe ->
+                      List.filter_map
+                        (function
+                          | PeIdent (s, _) -> Some s
+                          | _ -> None)
+                        m.binder_value.item_meta.name
+                      |> String.concat "::"
+                  | _ -> reject span "missing or unsafe I/O method")
+              | _ -> reject span "unknown I/O trait")
           | _ -> reject span "indirect primitive"
         in
         if (not internal) || String.starts_with ~prefix:(c.name ^ "::") callee
@@ -63,11 +80,33 @@ let controls (c : crate) =
       "sync_pending";
       "replace_vote";
       "sync_parent";
+      "mark_durable";
     ]
   in
   let lookup n =
-    BatchPool.find c
-      ((if List.mem n ("flush" :: disk) then "storage::" else "node::") ^ n)
+    if List.mem n [ "get"; "put"; "close_write" ] then
+      BatchPool.functions c
+      |> List.filter (fun (f : fun_decl) ->
+             f.item_meta.is_local && f.signature.inputs <> []
+             && path f = c.name ^ "::port::" ^ n)
+      |> BatchPool.one n
+    else
+      BatchPool.find c
+        ((if List.mem n ("flush" :: disk) then "storage::"
+          else if
+            List.mem n
+              [
+                "read_chunk";
+                "read_frame";
+                "add_chunk";
+                "at_eof";
+                "drain_stream";
+                "release_frame";
+                "transmit";
+              ]
+          then "port::"
+          else "node::")
+        ^ n)
   in
   let effects =
     disk
@@ -142,6 +181,7 @@ let controls (c : crate) =
       ( "storage::open",
         [
           "storage::sync";
+          "port::receive";
           "wire::unsnapshot";
           "storage::valid_log";
           "wire::recovery";
@@ -155,7 +195,7 @@ let controls (c : crate) =
       ( "node::serve",
         [
           "node::timeout";
-          "node::receive";
+          "port::receive";
           "framing::client";
           "wire::unclient";
           "node::invalid";
@@ -167,7 +207,7 @@ let controls (c : crate) =
           "node::handle_rpc";
           "node::invalid";
         ] );
-      ("node::receive", [ "node::read_frame" ]);
+      ("port::receive", [ "port::new"; "port::read_frame"; "port::failure" ]);
       ("node::valid_body", [ "framing::payload"; "storage::valid_log" ]);
       ("node::admitted", [ "wire::route" ]);
       ( "node::rpc",
@@ -188,40 +228,61 @@ let controls (c : crate) =
           "storage::log";
         ] );
     ];
-  let unwrap = "core::result::unwrap"
+  let ok = "core::result::is_ok"
   and join = [ "std::path::deref"; "std::path::join" ] in
   List.iter
     (fun (n, seq) -> check_calls c (lookup n) seq)
     [
-      ("create_pending", join @ [ "std::fs::create"; unwrap ]);
+      ( "create_pending",
+        join
+        @ [ "std::fs::create"; "core::result::ok"; "core::option::is_some" ] );
       ( "write_pending",
         [
           "core::option::as_mut";
           "core::option::unwrap";
+          local_path "port::new";
           local_path "storage::encode";
           "alloc::vec::deref";
-          "core::io::write::Write::write_all";
-          unwrap;
+          local_path "adapters::write_all";
         ] );
       ( "sync_pending",
         [
           "core::option::as_ref";
           "core::option::unwrap";
           "std::fs::sync_all";
-          unwrap;
+          ok;
         ] );
-      ("replace_vote", join @ join @ [ "std::fs::rename"; unwrap ]);
-      ("sync_parent", [ "std::fs::sync_all"; unwrap ]);
-      ("read_chunk", [ "core::array::as_mut_slice"; "std::net::tcp::read" ]);
-      ("add_chunk", [ "core::array::index"; local_path "framing::feed" ]);
+      ("replace_vote", join @ join @ [ "std::fs::rename"; ok ]);
+      ("sync_parent", [ "std::fs::sync_all"; ok ]);
+      ("mark_durable", []);
+      ("read_chunk", [ local_path "adapters::next" ]);
+      ("add_chunk", [ "alloc::vec::deref"; local_path "framing::feed" ]);
       ("release_frame", [ "core::mem::take" ]);
       ( "transmit",
         [
-          "core::io::write::Write::write_all";
-          "core::result::branch";
-          "core::result::from_residual";
-          "std::net::tcp::shutdown";
+          local_path "port::new";
+          local_path "adapters::transmit";
+          local_path "port::failure";
         ] );
+      ( "put",
+        [
+          "core::io::write::Write::write";
+          "core::io::error::kind";
+          "core::io::error::eq";
+        ] );
+      ( "get",
+        [
+          "core::array::repeat";
+          "core::array::as_mut_slice";
+          "alloc::io::read::Read::read";
+          "core::array::as_slice";
+          "core::slice::len";
+          "core::array::index";
+          "alloc::slice::to_vec";
+          "core::io::error::kind";
+          "core::io::error::eq";
+        ] );
+      ("close_write", [ "std::net::tcp::shutdown" ]);
       ( "valid_header",
         [
           local_path "wire::unresponse";
@@ -234,7 +295,7 @@ let controls (c : crate) =
       ( "receive_reply",
         [
           "alloc::vec::len";
-          local_path "node::receive";
+          local_path "port::receive";
           "alloc::vec::deref";
           "alloc::vec::deref";
           local_path "framing::reply";
@@ -245,7 +306,7 @@ let controls (c : crate) =
       ( "send_request",
         [
           "alloc::vec::deref";
-          local_path "node::transmit";
+          local_path "port::transmit";
           "core::result::is_ok";
         ] );
       ( "send_reply",
@@ -259,9 +320,291 @@ let controls (c : crate) =
           "alloc::vec::deref";
           local_path "framing::encode_reply";
           "alloc::vec::deref";
-          local_path "node::transmit";
+          local_path "port::transmit";
         ] );
     ];
+  (* A primitive's success must be the actual final call result. A negated or
+     discarded return must not receive the same Boolean effect label. *)
+  let meaningful (b : block) =
+    List.filter
+      (fun (s : statement) ->
+        match s.kind with
+        | StorageLive _ | StorageDead _ | Borrowck _ | Drop _ -> false
+        | _ -> true)
+      b.statements
+  in
+  List.iter
+    (fun name ->
+      let b = (body (lookup name)).body in
+      match List.rev (meaningful b) with
+      | { kind = Return; _ } :: { kind = Call (_, dst, _); _ } :: _
+        when local b.span dst = LocalId.zero -> ()
+      | { kind = Return; _ }
+        :: { kind = Assign (ret, Use ((Copy (p, _) | Move p), _)); _ }
+        :: { kind = Call (_, dst, _); _ }
+        :: _
+        when local b.span ret = LocalId.zero
+             && local b.span p = local b.span dst -> ()
+      | _ -> reject b.span ("ignored or altered status in " ^ name))
+    [
+      "create_pending";
+      "write_pending";
+      "sync_pending";
+      "replace_vote";
+      "sync_parent";
+      "add_chunk";
+    ];
+  let mark = (body (lookup "mark_durable")).body in
+  let committed =
+    match meaningful mark with
+    | [
+     {
+       kind =
+         Assign
+           ( {
+               kind =
+                 PlaceProjection
+                   ({ kind = PlaceProjection (ctx, Deref); _ }, Field (None, i));
+               _;
+             },
+             Use (Constant { kind = CBool true; _ }, _) );
+       _;
+     };
+     { kind = Assign (ret, Aggregate (_, [])); _ };
+     { kind = Return; _ };
+    ]
+      when local mark.span ctx = LocalId.of_int 1
+           && local mark.span ret = LocalId.zero -> i
+    | _ -> reject mark.span "invalid durable marker"
+  in
+  let sync =
+    BatchPool.functions c
+    |> List.filter (fun (f : fun_decl) ->
+           f.item_meta.is_local && f.signature.inputs <> []
+           && path f = local_path "storage::sync")
+    |> BatchPool.one "storage::sync"
+  in
+  let b = (body sync).body in
+  let bad () = reject b.span "missing fail-stop publication check" in
+  (match List.rev (meaningful b) with
+  | { kind = Return; _ }
+    :: { kind = Assign (_, Aggregate (_, [])); _ }
+    :: {
+         kind =
+           Switch
+             ( {
+                 scrutinee = SwitchValue (Move pred);
+                 branches = [ ({ kind = CBool false; _ }, no) ];
+                 fallback = Some yes;
+               },
+               arms );
+         _;
+       }
+    :: {
+         kind =
+           Assign
+             ( tmp,
+               Use
+                 ( Copy ({ kind = PlaceProjection (ctx, Field (None, i)); _ }, _),
+                   _ ) );
+         _;
+       }
+    :: { kind = Call ({ args = [ Move arg ]; _ }, _, _); _ }
+    :: {
+         kind =
+           Assign
+             (arg', RvRef ({ kind = PlaceProjection (ptr, Deref); _ }, _, _));
+         _;
+       }
+    :: { kind = Assign (ptr', RvRef (ctx', _, _)); _ }
+    :: { kind = Assign (init, Aggregate (_, fields)); _ }
+    :: _
+    when i = committed
+         && local b.span tmp = local b.span pred
+         && local b.span arg = local b.span arg'
+         && local b.span ptr = local b.span ptr'
+         && local b.span ctx = local b.span ctx'
+         && local b.span init = local b.span ctx
+         && List.length arms = 2 -> (
+      match
+        ( List.nth_opt fields (FieldId.to_int i),
+          meaningful (List.nth arms (BranchId.to_int yes)),
+          List.rev (meaningful (List.nth arms (BranchId.to_int no))) )
+      with
+      | ( Some (Constant { kind = CBool false; _ }),
+          [],
+          { kind = Panic _; _ } :: _ ) -> ()
+      | _ -> bad ())
+  | _ -> bad ());
+  (* Associate the EOF latch with the actual Input::Eof branch, never
+     the error fallback. Resolve variants by name, not numeric tag. *)
+  let variant span (ty : type_decl_ref) tag =
+    match TypeDeclId.Map.find_opt ty.id c.type_decls with
+    | Some (Ok { kind = Enum vs; _ }) -> (VariantId.nth vs tag).variant_name
+    | _ -> reject span "missing I/O enum"
+  in
+  let check_bool span value (arm : block) =
+    match List.rev (meaningful arm) with
+    | { kind = Assign (ret, Use (Constant { kind = CBool bit; _ }, _)); _ }
+      :: rest
+      when local span ret = LocalId.zero && bit = value -> rest
+    | _ -> reject span "invalid I/O branch status"
+  in
+  let read = (body (lookup "read_chunk")).body in
+  let eof =
+    match meaningful (body (lookup "at_eof")).body with
+    | [
+     {
+       kind =
+         Assign
+           ( ret,
+             Use
+               ( Copy
+                   ( {
+                       kind =
+                         PlaceProjection
+                           ( { kind = PlaceProjection (ctx, Deref); _ },
+                             Field (None, i) );
+                       _;
+                     },
+                     _ ),
+                 _ ) );
+       _;
+     };
+     { kind = Return; _ };
+    ]
+      when local read.span ctx = LocalId.of_int 1
+           && local read.span ret = LocalId.zero -> i
+    | _ -> reject read.span "invalid EOF check"
+  in
+  let cases b =
+    match List.rev (meaningful b) with
+    | { kind = Return; _ }
+      :: {
+           kind =
+             Switch
+               ({ scrutinee = SwitchDiscriminant p; branches; fallback }, arms);
+           _;
+         }
+      :: { kind = Call (call, dst, _); _ }
+      :: rest
+      when local b.span p = local b.span dst ->
+        let arm j = List.nth arms (BranchId.to_int j) in
+        let by_name name =
+          List.filter_map
+            (fun ((v : constant_expr), j) ->
+              match v.kind with
+              | CDiscriminant (ty, tag) when variant b.span ty tag = name ->
+                  Some (arm j)
+              | _ -> None)
+            branches
+          |> BatchPool.one name
+        in
+        (by_name, Option.map arm fallback, call, rest, List.length branches)
+    | _ -> reject b.span "missing device result switch"
+  in
+  let arm, other, _, _, count = cases read in
+  (match (check_bool read.span false (arm "Eof"), other) with
+  | ( [
+        {
+          kind =
+            Assign
+              ( {
+                  kind =
+                    PlaceProjection
+                      ( { kind = PlaceProjection (ctx, Deref); _ },
+                        Field (None, i) );
+                  _;
+                },
+                Use (Constant { kind = CBool true; _ }, _) );
+          _;
+        };
+      ],
+      Some error )
+    when count = 2
+         && local read.span ctx = LocalId.of_int 1
+         && i = eof
+         && check_bool read.span false error = [] -> ()
+  | _ -> reject read.span "error confused with EOF");
+  ignore (check_bool read.span true (arm "Chunk"));
+  let close = (body (lookup "close_write")).body in
+  let arm, other, call, rest, count = cases close in
+  (match (call.args, rest) with
+  | ( [ Move _; Move mode ],
+      {
+        kind = Assign (tmp, Aggregate (AggregatedAdt (ty, Some tag, None), []));
+        _;
+      }
+      :: _ )
+    when count = 2 && other = None
+         && local close.span mode = local close.span tmp
+         && variant close.span ty tag = "Write" -> ()
+  | _ -> reject close.span "expected write half-close");
+  ignore (check_bool close.span true (arm "Ok"));
+  ignore (check_bool close.span false (arm "Err"));
+  (* Inspect the result arms of the single-call shims. Treat only a zero
+     read as EOF. An ordinary OS error must never become a retry or EOF. *)
+  let expect_event name block =
+    match List.rev (meaningful block) with
+    | {
+        kind = Assign (ret, Aggregate (AggregatedAdt (ty, Some tag, None), _));
+        _;
+      }
+      :: _
+      when local block.span ret = LocalId.zero
+           && variant block.span ty tag = name -> ()
+    | _ -> reject block.span ("expected I/O event " ^ name)
+  in
+  let guarded b =
+    match List.rev (meaningful b) with
+    | {
+        kind =
+          Switch
+            ( {
+                scrutinee = SwitchValue _;
+                branches = [ ({ kind = CBool bit; _ }, one) ];
+                fallback = Some other;
+              },
+              arms );
+        _;
+      }
+      :: _
+      when List.length arms = 2 ->
+        let at i = List.nth arms (BranchId.to_int i) in
+        if bit then (at one, at other) else (at other, at one)
+    | _ -> reject b.span "missing primitive status test"
+  in
+  let outcomes n =
+    let b = (body (lookup n)).body in
+    let arm, other, _, _, count = cases b in
+    if other <> None || count <> 2 then reject b.span "missing I/O error";
+    let retry, fail = guarded (arm "Err") in
+    expect_event "Interrupted" retry;
+    expect_event "Failed" fail;
+    arm "Ok"
+  in
+  expect_event "Wrote" (outcomes "put");
+  (match meaningful (outcomes "get") with
+  | [
+   {
+     kind =
+       Switch
+         ( {
+             scrutinee = SwitchValue _;
+             branches =
+               [ ({ kind = CInteger (UnsignedInteger (Usize, n)); _ }, zero) ];
+             fallback = Some data;
+           },
+           arms );
+     _;
+   };
+  ]
+    when Z.equal n Z.zero && List.length arms = 2 ->
+      expect_event "Eof" (List.nth arms (BranchId.to_int zero));
+      let valid, oversize = guarded (List.nth arms (BranchId.to_int data)) in
+      expect_event "Chunk" valid;
+      expect_event "Failed" oversize
+  | _ -> reject read.span "missing zero read test");
   let ids = List.map (fun n -> ((lookup n).def_id, n)) effects in
   let lower n =
     let f = lookup n in

@@ -233,3 +233,166 @@ fn truncated_or_concatenated() {
     assert!(!framing::client(&[0; 10]));
     assert!(framing::client(&[0; 9]));
 }
+
+#[test]
+fn publication_failures() {
+    for stage in [
+        "create_pending",
+        "write_pending",
+        "sync_pending",
+        "replace_vote",
+        "sync_parent",
+    ] {
+        let root = dir(stage);
+        let mut s = Store::open(root.clone(), vec![8]);
+        assert!(vote(&mut s, true, 7, &[]));
+        storage::FAULT.set(stage);
+        let failed = catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vote(&mut s, false, 7, &[1; storage::ENTRY])
+        }));
+        storage::FAULT.set("");
+        assert!(failed.is_err(), "{stage} acknowledged");
+        drop(s);
+        if stage == "write_pending" {
+            assert_eq!(fs::metadata(root.join("pending")).unwrap().len(), 7);
+        }
+        let s = Store::open(root, vec![8]);
+        // A failed directory sync may leave the renamed image visible on a live OS.
+        if stage == "sync_parent" {
+            assert_eq!(read_terms(&s), (7, 7));
+            assert_eq!(s.log(), [1; storage::ENTRY]);
+        } else {
+            assert_eq!(read_terms(&s), (7, 0));
+            assert!(s.log().is_empty());
+        }
+    }
+}
+
+#[test]
+fn pending_create_os_error() {
+    let root = dir("blocked");
+    let mut s = Store::open(root.clone(), vec![2]);
+    fs::create_dir(root.join("pending")).unwrap();
+    assert!(catch_unwind(std::panic::AssertUnwindSafe(|| vote(&mut s, true, 9, &[]))).is_err());
+    drop(s);
+    assert_eq!(read_terms(&Store::open(root, vec![2])), (0, 0));
+}
+
+mod io_cases {
+    use super::*;
+    use std::io::{self, ErrorKind, Read, Write};
+    struct Device {
+        data: Vec<u8>,
+        at: usize,
+        step: usize,
+        interrupt: bool,
+        fail: Option<usize>,
+    }
+    impl Device {
+        fn new(data: Vec<u8>, step: usize, fail: Option<usize>) -> Self {
+            Self {
+                data,
+                at: 0,
+                step,
+                interrupt: false,
+                fail,
+            }
+        }
+        fn permit(&mut self, len: usize) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            if self.fail == Some(self.at) {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            Ok(len
+                .min(self.step)
+                .min(self.fail.unwrap_or(usize::MAX) - self.at))
+        }
+    }
+    impl Write for Device {
+        fn write(&mut self, x: &[u8]) -> io::Result<usize> {
+            let n = self.permit(x.len())?;
+            self.data.extend_from_slice(&x[..n]);
+            self.at += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Read for Device {
+        fn read(&mut self, x: &mut [u8]) -> io::Result<usize> {
+            let n = self.permit(x.len().min(self.data.len() - self.at))?;
+            x[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+    #[test]
+    fn partial_and_interrupted() {
+        let data: Vec<u8> = (0..=100).collect();
+        for step in 1..=data.len() + 1 {
+            let mut w = Device::new(vec![], step, None);
+            assert!(adapters::write_all(&mut port::Port::new(&mut w), &data));
+            assert_eq!(w.data, data);
+            let mut r = Device::new(w.data, step, None);
+            assert_eq!(port::receive(&mut r, data.len()).unwrap(), data);
+            let mut r = Device::new(data.clone(), step, None);
+            assert!(port::receive(&mut r, data.len() - 1).is_err());
+        }
+        let mut zero = Device::new(vec![], 0, None);
+        assert!(!adapters::write_all(&mut port::Port::new(&mut zero), &data));
+        assert!(adapters::write_all(&mut port::Port::new(&mut zero), &[]));
+    }
+    #[test]
+    fn every_fault_offset() {
+        let data: Vec<u8> = (0..=100).collect();
+        for i in 0..=data.len() {
+            let mut r = Device::new(data.clone(), 7, Some(i));
+            assert_eq!(
+                port::receive(&mut r, data.len()).unwrap_err().kind(),
+                ErrorKind::TimedOut
+            );
+            let mut w = Device::new(vec![], 11, Some(i));
+            let ok = adapters::write_all(&mut port::Port::new(&mut w), &data);
+            assert_eq!(ok, i == data.len());
+            assert_eq!(w.data, data[..i]);
+        }
+    }
+    struct Socket {
+        n: usize,
+        closed: usize,
+        ok: bool,
+    }
+    impl adapters::Sink for Socket {
+        fn put(&mut self, _: &[u8]) -> adapters::Count {
+            adapters::Count::Wrote(self.n)
+        }
+    }
+    impl adapters::Socket for Socket {
+        fn close_write(&mut self) -> bool {
+            self.closed += 1;
+            self.ok
+        }
+    }
+    #[test]
+    fn shutdown_gate() {
+        for n in [0, 1, 5, 6, usize::MAX] {
+            for ok in [false, true] {
+                let mut s = Socket { n, closed: 0, ok };
+                let complete = n == 1 || n == 5;
+                assert_eq!(adapters::transmit(&mut s, b"hello"), complete && ok);
+                assert_eq!(s.closed, usize::from(complete));
+            }
+        }
+    }
+    #[test]
+    fn datagram_gate() {
+        for n in 0..=17 {
+            assert_eq!(adapters::datagram(n, true), n == 16);
+            assert!(!adapters::datagram(n, false));
+        }
+    }
+}

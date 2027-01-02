@@ -44,3 +44,6 @@ pub fn main() -> std::io::Result<()> {
 
 pub mod framing;
 pub mod wire;
+
+pub mod adapters;
+pub mod port;

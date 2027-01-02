@@ -1,6 +1,6 @@
-use crate::wire;
+use crate::{adapters, port, wire};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+
 use std::path::PathBuf;
 
 pub const ENTRY: usize = 29;
@@ -43,7 +43,9 @@ impl Store {
             Ok(meta) => {
                 let prefix = 20 + s.identity.len();
                 assert!(meta.len() <= (2 * (prefix + MAX)) as u64);
-                let bytes = fs::read(path).unwrap();
+                let mut file = File::open(path).unwrap();
+                let bytes = port::receive(&mut file, meta.len() as usize).unwrap();
+                assert_eq!(bytes.len() as u64, meta.len());
                 assert!(bytes.len() >= 2 * prefix && bytes.len() % 2 == 0);
                 let (data, check) = bytes.split_at(bytes.len() / 2);
                 let (magic, high, last) = wire::unsnapshot(data[..20].try_into().unwrap());
@@ -84,10 +86,13 @@ impl Store {
         b
     }
     fn sync(&self) {
-        flush(&mut Flush {
+        let mut ctx = Flush {
             store: self,
             file: None,
-        });
+            committed: false,
+        };
+        flush(&mut ctx);
+        assert!(ctx.committed, "snapshot publication failed");
     }
 }
 
@@ -100,40 +105,71 @@ pub fn valid_log(bytes: &[u8]) -> bool {
 struct Flush<'a> {
     store: &'a Store,
     file: Option<File>,
+    committed: bool,
 }
-fn create_pending(c: &mut Flush) {
-    c.file = Some(File::create(c.store.root.join("pending")).unwrap());
+fn create_pending(c: &mut Flush) -> bool {
+    #[cfg(test)]
+    if FAULT.get() == "create_pending" {
+        return false;
+    }
+    c.file = File::create(c.store.root.join("pending")).ok();
+    c.file.is_some()
 }
-fn write_pending(c: &mut Flush) {
-    c.file
-        .as_mut()
-        .unwrap()
-        .write_all(&c.store.encode())
-        .unwrap();
+fn write_pending(c: &mut Flush) -> bool {
+    #[cfg(test)]
+    if FAULT.get() == "write_pending" {
+        use std::io::Write;
+        c.file
+            .as_mut()
+            .unwrap()
+            .write_all(&c.store.encode()[..7])
+            .unwrap();
+        return false;
+    }
+    let mut out = port::Port::new(c.file.as_mut().unwrap());
+    let ok = adapters::write_all(&mut out, &c.store.encode());
     #[cfg(test)]
     crash("written");
+    ok
 }
-fn sync_pending(c: &mut Flush) {
-    c.file.as_ref().unwrap().sync_all().unwrap();
+fn sync_pending(c: &mut Flush) -> bool {
+    #[cfg(test)]
+    if FAULT.get() == "sync_pending" {
+        return false;
+    }
+    let ok = c.file.as_ref().unwrap().sync_all().is_ok();
     #[cfg(test)]
     crash("synced");
+    ok
 }
-fn replace_vote(c: &mut Flush) {
-    fs::rename(c.store.root.join("pending"), c.store.root.join("vote")).unwrap();
+fn replace_vote(c: &mut Flush) -> bool {
+    #[cfg(test)]
+    if FAULT.get() == "replace_vote" {
+        return false;
+    }
+    let ok = fs::rename(c.store.root.join("pending"), c.store.root.join("vote")).is_ok();
     #[cfg(test)]
     crash("renamed");
+    ok
 }
-fn sync_parent(c: &mut Flush) {
-    c.store.directory.sync_all().unwrap();
+fn sync_parent(c: &mut Flush) -> bool {
+    #[cfg(test)]
+    if FAULT.get() == "sync_parent" {
+        return false;
+    }
+    let ok = c.store.directory.sync_all().is_ok();
     #[cfg(test)]
     crash("durable");
+    ok
+}
+fn mark_durable(c: &mut Flush) {
+    c.committed = true;
 }
 fn flush(c: &mut Flush) {
-    create_pending(c);
-    write_pending(c);
-    sync_pending(c);
-    replace_vote(c);
-    sync_parent(c);
+    if create_pending(c) && write_pending(c) && sync_pending(c) && replace_vote(c) && sync_parent(c)
+    {
+        mark_durable(c);
+    }
 }
 #[cfg(test)]
 fn crash(stage: &str) {
@@ -157,4 +193,9 @@ pub(super) fn save(s: &mut Store, high: u64, last: u64, log: &[u8]) {
     s.promised = high;
     s.accepted = last;
     s.sync();
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAULT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }

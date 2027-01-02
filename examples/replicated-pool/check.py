@@ -10,7 +10,7 @@ from pool_fixture import BIN, LEAN, MOD, run
 from llbc_fixture import renumber
 
 SRC = (HERE/"replica.rs").read_text()
-MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream"]
+MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof"]
 
 
 def change(old, new):
@@ -19,17 +19,21 @@ def change(old, new):
     return SRC.replace(old,new)
 
 
+PORT = (HERE/"port.rs").read_text()
+ADAPTERS = (HERE/"adapters.rs").read_text()
 NODE = (HERE/"node.rs").read_text()
 STORAGE = (HERE/"storage.rs").read_text()
 FRAME = (HERE/"framing.rs").read_text()
 WIRE = (HERE/"wire.rs").read_text()
 
 
-def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE):
+def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=PORT):
     path = base/name
     dest = path/MOD
     dest.mkdir(parents=True)
     (path/"replica.rs").write_text(src)
+    (path/"port.rs").write_text(port)
+    (path/"adapters.rs").write_text(ADAPTERS)
     (path/"node.rs").write_text(driver)
     (base/"durable-pool").mkdir(exist_ok=True)
     for file in ("durable.rs", "transport.rs"):
@@ -56,6 +60,7 @@ def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE):
     if name == "original":
         codec(path, WIRE, True)
         codec(path, FRAME, True, "framing")
+        codec(path, ADAPTERS, True, "adapters")
     if mode == "same":
         run(path,"diff","-u",LEAN/MOD/"ReplicaCore.lean",dest/"ReplicaCore.lean")
     print("Extracted",name)
@@ -81,6 +86,8 @@ def verify(path, fail=None):
         modules = ["Wire","WireProof"]
     if fail and fail[0] == "StreamProof" and not (path/MOD/"ReplicaProgram.lean").exists():
         modules = ["Framing","StreamProof"]
+    if fail and fail[0] == "AdapterProof" and not (path/MOD/"ReplicaProgram.lean").exists():
+        modules = ["Adapters","AdapterProof"]
     lib = LEAN/".lake/build/lib/lean"
     for pattern in ("Aeneas.*","Aeneas/*","Aeneas/Concurrent/*"):
         for item in lib.glob(pattern):
@@ -90,7 +97,7 @@ def verify(path, fail=None):
     env = dict(os.environ,LEAN_PATH=str(path)+os.pathsep+os.environ["LEAN_PATH"])
     for name in modules:
         file = MOD/(name+".lean")
-        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing"):
+        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing","Adapters"):
             (path/file).write_bytes((LEAN/file).read_bytes())
         run(path,"lean","-DwarningAsError=true","-o",file.with_suffix(".olean"),file,
             env=env,error=fail[1] if fail and fail[0]==name else None)
@@ -100,7 +107,28 @@ def verify(path, fail=None):
     print("Fresh end-to-end proof passed")
 
 
+def check_ports(base):
+    for name,a,b in [
+        ("failed_read_eof","self.error = Some(e);\n                Input::Failed","self.error = Some(e); Input::Eof"),
+        ("failed_write_retry","self.error = Some(e);\n                Count::Failed","self.error = Some(e); Count::Interrupted"),
+        ("one_byte_eof","Ok(0) => Input::Eof","Ok(1) => Input::Eof"),
+        ("false_marker","c.committed = true","c.committed = false"),
+        ("precommitted","committed: false","committed: true"),
+        ("unchecked_commit",'assert!(ctx.committed, "snapshot publication failed");',""),
+        ("ignored_barrier","let ok = c.store.directory.sync_all()","let ok = !c.store.directory.sync_all()"),
+        ("ignored_write","let ok = adapters::write_all","let ok = !adapters::write_all"),
+        ("close_read","Shutdown::Write","Shutdown::Read"),
+        ("close_error","self.error = Some(e);\n                false","self.error = Some(e); true"),
+        ("error_as_eof","Input::Eof =>","Input::Failed =>"),
+        ("false_eof","c.eof = true","c.eof = false"),
+        ("skip_receive","adapters::next(&mut c.port)","Input::Eof"),
+    ]:
+        assert STORAGE.count(a)+PORT.count(a)==1, name
+        extract(base,name,SRC,"reject",storage=STORAGE.replace(a,b),port=PORT.replace(a,b))
+
+
 def check(base):
+    check_ports(base)
     extract(base,"original",SRC)
     extract(base,"renumber",SRC)
     extract(base,"aliases",change("save(store, next, last, log);",
@@ -143,7 +171,7 @@ def check(base):
     extract(base,"bypass_save",SRC,"reject",storage=STORAGE.replace("    s.sync();",""))
     extract(base,"bypass_rpc",SRC,"reject",driver=NODE.replace("handle_rpc(&mut ctx);",""))
     extract(base,"missing_fsync",SRC,"reject",
-            storage=STORAGE.replace("c.file.as_ref().unwrap().sync_all().unwrap();",""))
+            storage=STORAGE.replace("c.file.as_ref().unwrap().sync_all().is_ok()","true"))
     for name,a,b in [
         ("wrong_endian","let b1 = v1.to_be_bytes();","let b1 = v1.to_le_bytes();"),
         ("bad_length","n % 29","n % 28"),
@@ -156,8 +184,8 @@ def check(base):
         codec(base/name,WIRE.replace(a,b,1))
         verify(base/name,("WireProof","error:"))
     for name,a,b in [
-        ("skip_parent","sync_parent(c);",""),
-        ("reverse_order","sync_pending(c);\n    replace_vote(c);","replace_vote(c); sync_pending(c);"),
+        ("skip_parent"," && sync_parent(c)",""),
+        ("reverse_order","sync_pending(c) && replace_vote(c)","replace_vote(c) && sync_pending(c)"),
         ("early_reply","process_vote(c);\n        send_reply(c);","send_reply(c); process_vote(c);"),
         ("wrong_gate","if valid_header(c)","if receive_reply(c)"),
     ]:
@@ -183,11 +211,23 @@ def check(base):
         ("invert_eof","if at_eof(c)","if !at_eof(c)"),
         ("invert_limit","if !add_chunk(c)","if add_chunk(c)"),
     ]:
-        assert NODE.count(a) == 1
-        path=extract(base,name,SRC,"driver",NODE.replace(a,b))
+        assert PORT.count(a) == 1
+        path=extract(base,name,SRC,"driver",port=PORT.replace(a,b))
         codec(path,WIRE)
         codec(path,FRAME,crate="framing")
         verify(path,("StreamProof","error:"))
+    for name,a,b in [
+        ("write_zero","n == 0","n == 1"),
+        ("skip_suffix","bytes = bytes.split_at(n).1;","return true;"),
+        ("write_error","Count::Failed => return false","Count::Failed => return true"),
+        ("lost_retry","Count::Interrupted => continue","Count::Interrupted => return false"),
+        ("early_shutdown","if !write_all","if write_all"),
+        ("failed_eof","other => return other","Input::Failed => return Input::Eof, other => return other"),
+        ("short_datagram","count == 16","count <= 16"),
+    ]:
+        assert ADAPTERS.count(a) == 1
+        codec(base/name,ADAPTERS.replace(a,b),crate="adapters")
+        verify(base/name,("AdapterProof","error:"))
     verify(base/"original")
     for name,a,b in [
         ("minority","(a & b) | (b & c) | (a & c)","a | b | c"),

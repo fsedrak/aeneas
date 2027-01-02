@@ -81,7 +81,7 @@ theorem rules_eq : extracted [.read,.decide,.sync,.reply] = model := by
 
 inductive Effect where
   | read_chunk | add_chunk | drain_stream | at_eof | release_frame
-  | create_pending | write_pending | sync_pending | replace_vote | sync_parent
+  | create_pending | write_pending | sync_pending | replace_vote | sync_parent | mark_durable
   | admitted | process_vote | send_reply | send_request | receive_reply | valid_header | read_payload
   | more_peers | ping | receive_result | current_result | commit_result
   | receive_tcp | dispatch | receive_udp | reply_udp | refresh | pulse | jobs

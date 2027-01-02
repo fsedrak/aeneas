@@ -1,4 +1,4 @@
-import Aeneas.Concurrent.ReplicaStream
+import Aeneas.Concurrent.AdapterProof
 open Aeneas.Std Aeneas.Concurrent.Replica
 
 def first : State Entry := promise (promise {} .a 3#u64) .b 3#u64
@@ -310,3 +310,25 @@ end TransportChecks
 #print axioms Stream.response_ok
 #print axioms Stream.framed_prepare
 #print axioms Stream.framed_verified
+#print axioms Adapter.start
+#print axioms Adapter.progress
+#print axioms Adapter.transfer
+#print axioms Adapter.transmit_result
+#print axioms Adapter.packet
+#print axioms Adapter.read_result
+#print axioms Adapter.drain_eq
+#print axioms Adapter.receive_result
+#print axioms Adapter.publish_iff
+#print axioms Adapter.disk_path
+#print axioms Adapter.failure_atomic
+#print axioms Adapter.link_eq
+#print axioms Adapter.send_failed
+#print axioms Adapter.persist_eq
+#print axioms Adapter.call_eq
+#print axioms Adapter.reply_eq
+#print axioms Adapter.no_reply
+#print axioms Adapter.create_failed
+#print axioms Adapter.io_prepare
+#print axioms Adapter.io_verified
+#print axioms Adapter.reload_exact
+#print axioms Adapter.restart
