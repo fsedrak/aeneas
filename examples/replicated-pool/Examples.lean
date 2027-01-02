@@ -1,4 +1,4 @@
-import Aeneas.Concurrent.CommandProof
+import Aeneas.Concurrent.SocketProof
 open Aeneas.Std Aeneas.Concurrent.Replica
 
 def first : State Entry := promise (promise {} .a 3#u64) .b 3#u64
@@ -562,3 +562,34 @@ example : cli.display buffer [] .NoQuorum = .ok (3#u8,ascii "NO_QUORUM\n") := by
 #print axioms Client.CLI.command_eq
 #print axioms Client.CLI.invoked_eq
 #print axioms Client.CLI.command_end_to_end
+
+#print axioms Client.CLI.Concrete.emit_append
+#print axioms Client.CLI.Concrete.emit_nil
+#print axioms Client.CLI.Concrete.push
+#print axioms Client.CLI.Concrete.text
+#print axioms Client.CLI.Concrete.decimal_eq
+#print axioms Client.CLI.Concrete.field_eq
+#print axioms Client.CLI.Concrete.row_eq
+#print axioms Client.CLI.Concrete.stored
+#print axioms Client.CLI.Concrete.join
+#print axioms Client.CLI.Concrete.display
+#print axioms Client.CLI.Concrete.digits_bound
+#print axioms Client.CLI.Concrete.short64
+#print axioms Client.CLI.Concrete.short32
+#print axioms Client.CLI.Concrete.printed_bound
+#print axioms Client.CLI.Concrete.output_bound
+#print axioms Client.CLI.Concrete.fits
+#print axioms Client.CLI.Concrete.socket_eq
+#print axioms Client.CLI.Concrete.packet_ok
+#print axioms Client.CLI.Concrete.rpc_eq
+#print axioms Client.CLI.Concrete.attempt_eq
+#print axioms Client.CLI.Concrete.attempts
+#print axioms Client.CLI.Concrete.rejected
+#print axioms Client.CLI.Concrete.once
+#print axioms Client.CLI.Concrete.retried
+#print axioms Client.CLI.Concrete.invalid_input
+#print axioms Client.CLI.Concrete.one_shot
+#print axioms Client.CLI.Concrete.concrete_end_to_end
+#print axioms Client.CLI.Concrete.be128
+#print axioms Client.CLI.Concrete.v4_host
+#print axioms Client.CLI.Concrete.endpoint_roundtrip

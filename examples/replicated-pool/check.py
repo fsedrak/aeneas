@@ -1,5 +1,6 @@
 """Regenerate voter and quorum logic together, then compile fresh Lean modules."""
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -10,7 +11,7 @@ from pool_fixture import BIN, LEAN, MOD, run
 from llbc_fixture import renumber
 
 SRC = (HERE/"replica.rs").read_text()
-MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof"]
+MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof", "Bindings", "SinkProof", "BridgeProof", "SocketProof"]
 
 
 def change(old, new):
@@ -19,6 +20,7 @@ def change(old, new):
     return SRC.replace(old,new)
 
 
+BRIDGE = (HERE/"bridge.rs").read_text()
 CLI = (HERE/"cli.rs").read_text()
 RETRY = (HERE/"retry.rs").read_text()
 PORT = (HERE/"port.rs").read_text()
@@ -34,6 +36,7 @@ def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=POR
     dest = path/MOD
     dest.mkdir(parents=True)
     (path/"replica.rs").write_text(src)
+    (path/"bridge.rs").write_text(BRIDGE)
     (path/"cli.rs").write_text(CLI)
     (path/"retry.rs").write_text(RETRY)
     (path/"port.rs").write_text(port)
@@ -62,6 +65,7 @@ def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=POR
         return path
     run(path,"diff","-u",LEAN/MOD/"ReplicaProgram.lean",dest/"ReplicaProgram.lean")
     if name == "original":
+        bindings(path,BRIDGE,True)
         codec(path, WIRE, True)
         codec(path, FRAME, True, "framing")
         codec(path, ADAPTERS, True, "adapters")
@@ -90,6 +94,42 @@ def codec(path,src,compare=False,crate="wire"):
         run(path,"diff","-u",LEAN/MOD/file,dest/file)
 
 
+def link_bindings(file):
+    # Reuse standalone cli/retry/wire declarations already imported by the proofs.
+    # Preserve every adapter and core::net declaration verbatim, including impls.
+    raw = file.read_text()
+    header, body = raw.split("namespace bindings\n", 1)
+    body, trailer = body.rsplit("end bindings", 1)
+    if trailer.strip() or re.search(r"\b(sorry|axiom)\b", body):
+        raise ValueError("incomplete binding extraction")
+    blocks = re.split(r"(?m)(?=^/-- )", body.strip())
+    imports = "".join("public import Aeneas.Concurrent."+m+"\n" for m in ("Cli","Retry","Wire"))
+    output = header.replace("public import Aeneas\n", imports)+"namespace bindings\n\n"
+    for block in filter(None,blocks):
+        label = block.splitlines()[0].split("[",1)[1]
+        if label.startswith(("bindings::cli::","bindings::retry::","bindings::wire::")):
+            continue
+        if not label.startswith(("bindings::bridge::","core::net::")):
+            raise ValueError("unexpected declaration "+label)
+        output += block.rstrip()+"\n\n"
+    file.write_text(output+"end bindings\n")
+
+
+def bindings(path,source,compare=False):
+    dest = path/MOD
+    dest.mkdir(parents=True,exist_ok=True)
+    for name,src in [("bridge",source),("wire",WIRE),("retry",RETRY),("cli",CLI)]:
+        (path/(name+".rs")).write_text(src)
+    (path/"bindings.rs").write_bytes((HERE/"bindings.rs").read_bytes())
+    run(path,"charon","rustc","--include","core::net","--preset=aeneas",
+        "--no-dedup-serialized-ast","--dest-file=bindings.llbc","--",
+        "--crate-type","lib","--edition","2021","bindings.rs")
+    run(path,BIN,"-backend","lean","bindings.llbc","-dest",dest)
+    link_bindings(dest/"Bindings.lean")
+    if compare:
+        run(path,"diff","-u",LEAN/MOD/"Bindings.lean",dest/"Bindings.lean")
+
+
 def verify(path, fail=None):
     modules = MODULES
     if fail and fail[0] == "WireProof":
@@ -104,6 +144,8 @@ def verify(path, fail=None):
         modules = ["Cli","CliProof"]
     if fail and fail[0] in ("EndpointProof","ConsoleProof","CommandProof"):
         modules = ["Cli",fail[0]]
+    if fail and fail[0] in ("SinkProof","BridgeProof"):
+        modules = ["Bindings",fail[0]]
     lib = LEAN/".lake/build/lib/lean"
     for pattern in ("Aeneas.*","Aeneas/*","Aeneas/Concurrent/*"):
         for item in lib.glob(pattern):
@@ -113,7 +155,7 @@ def verify(path, fail=None):
     env = dict(os.environ,LEAN_PATH=str(path)+os.pathsep+os.environ["LEAN_PATH"])
     for name in modules:
         file = MOD/(name+".lean")
-        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing","Adapters","Retry","Cli"):
+        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing","Adapters","Retry","Cli","Bindings"):
             (path/file).write_bytes((LEAN/file).read_bytes())
         run(path,"lean","-DwarningAsError=true","-o",file.with_suffix(".olean"),file,
             env=env,error=fail[1] if fail and fail[0]==name else None)
@@ -141,6 +183,29 @@ def check_ports(base):
     ]:
         assert STORAGE.count(a)+PORT.count(a)==1, name
         extract(base,name,SRC,"reject",storage=STORAGE.replace(a,b),port=PORT.replace(a,b))
+
+
+def check_bridge(base):
+    for name,a,b in [
+        ("ipv4_endian","(a.bits as u32).to_be_bytes()","(a.bits as u32).to_le_bytes()"),
+        ("ipv6_endian","a.bits.to_be_bytes()","a.bits.to_le_bytes()"),
+        ("drop_scope","a.scope,","0,"),
+        ("zero_port","a.port,\n            0,","0,\n            0,"),
+        ("packet_key","wire::client(op, k, v)","wire::client(op, v, k)"),
+        ("reply_key","cli::response(&bytes, op, k)","cli::response(&bytes, op, v)"),
+        ("fixed_route","cli::route(g, peer)","cli::route(g, 0)"),
+        ("miss_as_absent","_ => retry::Reply::Pending","_ => retry::Reply::Absent"),
+        ("drop_group","self.group = Some(g)","self.group = None"),
+        ("wrong_winner","cli::Completed::Stored(i, x)","cli::Completed::Stored(i, k)"),
+        ("once_key","rpc(&mut self.io, a, op, k, v)","rpc(&mut self.io, a, op, v, k)"),
+        ("sink_replace","self.push(b)","self.push(0)"),
+        ("sink_twice","self.push(b)","self.push(b); self.push(b)"),
+        ("hide_error","(code, bytes, driver.io)","(0, bytes, driver.io)"),
+    ]:
+        assert BRIDGE.count(a)==1, name
+        bindings(base/name,BRIDGE.replace(a,b))
+        target = "SinkProof" if name.startswith("sink_") else "BridgeProof"
+        verify(base/name,(target,"error:"))
 
 
 def check_commands(base):
@@ -209,6 +274,7 @@ def check_retry(base):
 
 
 def check(base):
+    check_bridge(base)
     check_commands(base)
     check_cli(base)
     check_retry(base)

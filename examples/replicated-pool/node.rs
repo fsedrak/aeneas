@@ -3,7 +3,7 @@
 use crate::durable::{self, Record};
 use crate::port::{receive, transmit};
 use crate::storage::{read_terms, Store, ENTRY, MAX};
-use crate::{adapters, cli, framing, retry, wire};
+use crate::{adapters, bridge, cli, framing, wire};
 use crate::{prefer, quorum, vote};
 use std::{
     collections::BTreeMap,
@@ -411,42 +411,29 @@ fn group(s: &str) -> Peers {
     assert!(p.iter().all(|a| a.port() != 0 && !a.ip().is_unspecified()));
     p
 }
-fn client_rpc(addr: SocketAddr, op: u8, key: u32, value: u32) -> io::Result<cli::Response> {
+fn client_rpc(addr: SocketAddr, packet: [u8; 9]) -> io::Result<Vec<u8>> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     timeout(&s, Duration::from_secs(5))?;
-    transmit(&mut s, &wire::client(op, key, value))?;
-    cli::response(&receive(&mut s, 256)?, op, key).ok_or_else(invalid)
+    transmit(&mut s, &packet)?;
+    receive(&mut s, 256)
 }
 
-fn socket_addr(a: cli::Address) -> SocketAddr {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
-    if a.v6 {
-        SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::from(a.bits),
-            a.port,
-            0,
-            a.scope,
-        ))
-    } else {
-        SocketAddr::new(Ipv4Addr::from(a.bits as u32).into(), a.port)
+struct TcpChannel(Option<io::Error>);
+impl bridge::Channel for TcpChannel {
+    fn exchange(&mut self, addr: SocketAddr, packet: [u8; 9]) -> Option<Vec<u8>> {
+        match client_rpc(addr, packet) {
+            Ok(bytes) => {
+                self.0 = None;
+                Some(bytes)
+            }
+            Err(e) => {
+                self.0 = Some(e);
+                None
+            }
+        }
     }
-}
-
-struct Routes(cli::Group);
-impl retry::Exchange for Routes {
-    fn attempt(&mut self, peer: u8, key: u32, submit: Option<u32>) -> retry::Reply {
-        if peer == 2 {
-            thread::sleep(Duration::from_millis(60));
-        }
-        let (op, id, v) = cli::fields(key, submit);
-        let Some(addr) = cli::route(self.0, peer) else {
-            return retry::Reply::Pending;
-        };
-        match client_rpc(socket_addr(addr), op, id, v) {
-            Ok(cli::Response::Found(i, x, t, d)) => retry::Reply::Found(i, x, t, d),
-            Ok(cli::Response::Absent) => retry::Reply::Absent,
-            _ => retry::Reply::Pending,
-        }
+    fn pause(&mut self) {
+        thread::sleep(Duration::from_millis(60))
     }
 }
 
@@ -457,39 +444,14 @@ fn usage() -> io::Error {
     )
 }
 
-impl cli::Sink for Vec<u8> {
-    fn byte(&mut self, b: u8) {
-        self.push(b)
-    }
-}
-
-struct ClientDriver(Option<io::Error>);
-impl cli::Driver for ClientDriver {
-    fn once(&mut self, a: cli::Address, op: u8, k: u32, v: u32) -> Option<cli::Response> {
-        match client_rpc(socket_addr(a), op, k, v) {
-            Ok(reply) => Some(reply),
-            Err(e) => {
-                self.0 = Some(e);
-                None
-            }
-        }
-    }
-    fn retry(&mut self, g: cli::Group, k: u32, v: Option<u32>) -> cli::Completed {
-        match retry::run(&mut Routes(g), k, v) {
-            retry::Output::Stored(i, x) => cli::Completed::Stored(i, x),
-            retry::Output::Absent => cli::Completed::Absent,
-            retry::Output::Row(i, x, t, d) => cli::Completed::Row(i, x, t, d),
-        }
-    }
-}
-
 fn run_client(plan: Option<cli::Plan>) -> io::Result<()> {
     use std::io::Write;
-    let mut driver = ClientDriver(None);
-    let mut bytes = Vec::new();
-    let code = cli::invoke(&mut driver, &mut bytes, plan);
+    let (code, bytes, channel) = bridge::run(
+        TcpChannel(if plan.is_none() { Some(usage()) } else { None }),
+        plan,
+    );
     if code == 1 {
-        return Err(driver.0.unwrap_or_else(usage));
+        return Err(channel.0.unwrap_or_else(invalid));
     }
     io::stdout().lock().write_all(&bytes)?;
     if code != 0 {

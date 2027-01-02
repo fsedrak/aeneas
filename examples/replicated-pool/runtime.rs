@@ -609,18 +609,8 @@ fn client_status() {
 }
 
 fn parsed_address(s: &str) -> Option<std::net::SocketAddr> {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
     match cli::dispatch(b"status", 3, s.as_bytes(), b"", b"")? {
-        cli::Plan::Once(a, 10, 0, 0) => Some(if a.v6 {
-            SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::from(a.bits),
-                a.port,
-                0,
-                a.scope,
-            ))
-        } else {
-            SocketAddr::new(Ipv4Addr::from(a.bits as u32).into(), a.port)
-        }),
+        cli::Plan::Once(a, 10, 0, 0) => Some(bridge::socket(a)),
         _ => panic!("status routed as a data command"),
     }
 }
@@ -760,4 +750,105 @@ fn output_bytes() {
             }
         }
     }
+}
+
+#[derive(Default)]
+struct Scripted {
+    replies: std::collections::VecDeque<Option<Vec<u8>>>,
+    calls: Vec<(std::net::SocketAddr, [u8; 9])>,
+    pauses: Vec<usize>,
+}
+impl bridge::Channel for Scripted {
+    fn exchange(&mut self, a: std::net::SocketAddr, p: [u8; 9]) -> Option<Vec<u8>> {
+        self.calls.push((a, p));
+        self.replies.pop_front().expect("unexpected extra RPC")
+    }
+    fn pause(&mut self) {
+        self.pauses.push(self.calls.len())
+    }
+}
+
+#[test]
+fn concrete_retry() {
+    let group = "1.2.3.4:123,[fe80::1%17]:65535,[::ffff:10.20.30.40]:3";
+    for n in 0..=18 {
+        for (word, argc, op, v, stdout) in [
+            ("retry-get", 4, 12, 0, "OK 42 999 8 true\n"),
+            ("retry-submit", 5, 11, 257, "STORED 42 999\n"),
+        ] {
+            let mut io = Scripted::default();
+            for i in 0..n {
+                io.replies.push_back(match i % 5 {
+                    0 => None,
+                    1 => Some(b"NO_QUORUM\n".to_vec()),
+                    2 => Some(b"OK 43 999 8 true\n".to_vec()),
+                    3 => Some(vec![0xff; 257]),
+                    _ => Some(if op == 11 {
+                        b"ABSENT\n".to_vec()
+                    } else {
+                        b"OK 42".to_vec()
+                    }),
+                });
+            }
+            io.replies.push_back(Some(b"OK 42 999 8 true\n".to_vec()));
+            let p = cli::dispatch(word.as_bytes(), argc, group.as_bytes(), b"42", b"257");
+            let (code, line, io) = bridge::run(io, p);
+            assert_eq!(code, 0);
+            assert_eq!(line, stdout.as_bytes());
+            assert_eq!(io.calls.len(), n + 1);
+            assert_eq!(io.pauses, (2..=n).step_by(3).collect::<Vec<_>>());
+            for (i, (a, b)) in io.calls.iter().enumerate() {
+                assert_eq!(*a, group.split(',').nth(i % 3).unwrap().parse().unwrap());
+                assert_eq!(wire::unclient(*b), (op, 42, v));
+            }
+        }
+    }
+}
+
+#[test]
+fn concrete_driver_errors() {
+    use retry::Exchange;
+    let (code, line, io) = bridge::run(Scripted::default(), None);
+    assert_eq!((code, line), (1, vec![]));
+    let mut c = bridge::Client { io, group: None };
+    assert!(matches!(c.attempt(0, 1, None), retry::Reply::Pending));
+    c.group = cli::peers(b"1.2.3.4:1,[::1]:2,[fe80::1%5]:3");
+    assert!(c.group.is_some());
+    for i in 3..=255 {
+        assert!(matches!(c.attempt(i, 1, None), retry::Reply::Pending));
+    }
+    assert!(c.io.calls.is_empty() && c.io.pauses.is_empty());
+    for (reply, code, expected) in [
+        (None, 1, ""),
+        (Some(""), 1, ""),
+        (Some("OK 2 3 4 true\n"), 1, ""),
+        (Some("ABSENT\n"), 0, "ABSENT\n"),
+        (Some("NO_QUORUM\n"), 3, "NO_QUORUM\n"),
+    ] {
+        let mut io = Scripted::default();
+        io.replies.push_back(reply.map(|s| s.as_bytes().to_vec()));
+        let (exit, out, io) = bridge::run(io, cli::dispatch(b"get", 4, b"[::1]:2", b"1", b""));
+        assert_eq!(exit, code);
+        assert_eq!(out, expected.as_bytes());
+        assert_eq!(
+            io.calls,
+            vec![("[::1]:2".parse().unwrap(), wire::client(12, 1, 0))]
+        );
+    }
+}
+
+#[test]
+fn vec_sink_preserves_prefix() {
+    let mut out = vec![1, 2, 3];
+    for i in 0..=255 {
+        cli::Sink::byte(&mut out, i)
+    }
+    assert_eq!(&out[..3], &[1, 2, 3]);
+    assert_eq!(out[3..], (0..=255).collect::<Vec<_>>());
+    let status = cli::Response::Status(false, u64::MAX, u64::MAX, 65536);
+    assert_eq!(cli::display(&mut out, status), 0);
+    assert_eq!(
+        &out[259..],
+        b"follower 18446744073709551615 18446744073709551615 65536\n"
+    );
 }

@@ -267,12 +267,41 @@ and successful exit of a retrying call to its linearization and the
 corresponding durable row under the same assumptions as
 `client_end_to_end`.
 
-The proof starts with argv slices and ends with buffered stdout and an
-exit status. It instantiates the driver and byte sink in Lean. OS argument
-collection, the adapter between numeric fields and Rust socket types,
-the concrete driver and sink implementations, system calls, stderr and
-the final write and process exit remain trusted. Address order must
-correspond to the voter identities in the execution. The administrative
+### Concrete client adapters
+
+The executable uses [bridge.rs](bridge.rs) for the driver, retry exchange,
+socket conversion and vector sink. [bindings.rs](bindings.rs) groups those
+adapters with the same CLI, retry and wire modules used by the binary.
+Charon includes the Rust `core::net` implementations. The regeneration
+script links the [generated adapters](../../backends/lean/Aeneas/Concurrent/Bindings.lean)
+to the separately extracted CLI, retry and wire declarations by source
+module, rejecting unknown declarations and incomplete extractions.
+
+* [SocketProof](../../backends/lean/Aeneas/Concurrent/SocketProof.lean)
+  proves that converting any successfully parsed endpoint to a Rust
+  socket and decoding its octets returns the original address. IPv4
+  addresses fit in 32 bits. IPv6 retains the scope ID and sets flow
+  information to zero. Both forms preserve the port and use network order.
+* [SinkProof](../../backends/lean/Aeneas/Concurrent/SinkProof.lean)
+  verifies the actual `Vec<u8>` push implementation of the sink against
+  list append in the Aeneas vector model. The proof preserves existing
+  bytes, checks the size bound and shows each possible formatted result
+  fits in 80 bytes, even for maximal unsigned values.
+* [BridgeProof](../../backends/lean/Aeneas/Concurrent/BridgeProof.lean)
+  relates the concrete exchange to the model on every peer index.
+  `invalid_input` and `one_shot` cover rejection and one-shot calls.
+  `retried` lifts any finite attempt trace ending in an observation through
+  the concrete driver. `concrete_end_to_end` proves linearizability, conditional
+  completion and exact vector contents for retrying commands under the
+  execution and progress assumptions above.
+
+The remaining channel contract takes an actual socket address and a
+nine-byte packet and returns a response vector or transport failure.
+A pause leaves the logical network state unchanged. The model assumes
+each attempted exchange returns and the ordered endpoints identify the
+intended voters. OS argument collection, the TCP channel implementation,
+wall-clock scheduling, physical allocation, stderr, the final stdout
+write and process exit remain outside this theorem. The administrative
 commands `init`, `serve` and `worker` have separate argument handling.
 
 ### Byte codecs and RPCs
@@ -415,7 +444,12 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs 25 Rust tests and 14 local process scenarios.
+toolchains. `--runtime-only` runs 28 Rust tests and 14 local process scenarios.
+Concrete-driver tests inject zero through eighteen failed attempts before a
+successful read or write. They check socket addresses, request bytes, pause
+positions, invalid routes, nonempty vector prefixes and all 256 byte values.
+Fourteen adapter mutations cover address endianness, port, scope, key and
+route changes, altered retry results, lost errors and corrupt sink writes.
 The CLI loopback scenario checks exact request bytes, output and exit codes.
 Parser tests cover every truncation of representative rows, every opcode,
 numeric limits, malformed separators, wrong keys and trailing data.
