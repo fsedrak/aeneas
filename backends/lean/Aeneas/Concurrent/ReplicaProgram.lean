@@ -4,4 +4,14 @@ public import Aeneas.Concurrent.ReplicaIR
 @[expose] public section
 namespace extracted_replica
 def program : List Aeneas.Concurrent.Replica.Op := [.read, .decide, .sync, .reply]
+open Aeneas.Concurrent.Replica
+def heartbeat_loop : Code := (.repeatBody (.test .more_peers (.act .ping .again) .leave) .stop)
+def inbox_loop : Code := (.repeatBody (.test .receive_result (.test .current_result (.act .commit_result .stop) .again) .leave) .stop)
+def listen_loop : Code := (.repeatBody (.test .receive_tcp (.act .dispatch .again) .again) .stop)
+def worker_loop : Code := (.repeatBody (.test .receive_udp (.act .reply_udp .again) .again) .stop)
+def election_loop : Code := (.repeatBody (.test .refresh (.act .pulse (.act .jobs (.act .clients .again))) (.test .expired (.act .elect (.act .clients .again)) (.act .clients .again))) .stop)
+def prepare_loop : Code := (.repeatBody (.test .more (.act .prepare_peer .again) .leave) .stop)
+def accept_loop : Code := (.repeatBody (.test .more (.act .accept_peer .again) .leave) .stop)
+def campaign : Code := (.act .prepare_loop (.test .promises (.test .local_accept (.act .accept_loop (.test .accepted (.act .install .stop) .stop)) .stop) .stop))
+def transact : Code := (.test .serving (.test .writing (.test .submit_round (.act .answer_client .stop) .stop) (.test .read_round (.act .answer_client .stop) .stop)) .stop)
 end extracted_replica

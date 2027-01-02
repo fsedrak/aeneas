@@ -30,3 +30,14 @@ pub fn vote(store: &mut Store, prepare: bool, ballot: u64, log: &[u8]) -> bool {
 
 #[cfg(test)]
 mod runtime;
+
+#[cfg(not(test))]
+#[allow(dead_code)]
+#[path = "../durable-pool/durable.rs"]
+mod durable;
+#[cfg(not(test))]
+mod node;
+#[cfg(not(test))]
+pub fn main() -> std::io::Result<()> {
+    node::start()
+}

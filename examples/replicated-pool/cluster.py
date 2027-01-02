@@ -174,11 +174,74 @@ def worker(c):
     assert c.call(last,"get",5)==final
     assert c.call(last,"submit",5,999)==final
 
-for case in ("invalid","failover","local","chosen","worker"):
+
+def legal(history, initial, expected):
+    """Try all serializations that respect response-before-invocation."""
+    if not history:
+        return initial == expected
+    for i, (start, end, value, result) in enumerate(history):
+        if any(other[1] < start for other in history):
+            continue
+        after = initial if initial is not None else value
+        if result == after and legal(history[:i]+history[i+1:], after, expected):
+            return True
+    return False
+
+
+def concurrent(c):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    # Negative controls for stale reads, fabricated values and overwrites.
+    assert not legal([(1,2,10,10),(3,4,None,None)], None, 10)
+    assert not legal([(1,4,None,20),(2,3,10,10)], None, 10)
+    assert not legal([(1,3,20,20)], 10, 20)
+    assert legal([(1,5,None,None),(2,3,10,10)], None, 10)
+
+    for i in range(3):
+        c.start(i)
+    leader = c.leader()
+
+    def wave(node, key, initial):
+        args = [None, 11, None, 22, 33, None]
+        gate = Barrier(len(args), timeout=5)
+        def call(value):
+            gate.wait()
+            start = time.monotonic_ns()
+            line = (c.call(node, "get", key) if value is None else
+                    c.call(node, "submit", key, value))
+            end = time.monotonic_ns()
+            if line == "ABSENT":
+                assert value is None
+                result = None
+            else:
+                assert line and line.startswith(f"OK {key} ") and line.endswith(" 0 false"), line
+                result = int(line.split()[2])
+            return start, end, value, result
+        with ThreadPoolExecutor(max_workers=len(args)) as pool:
+            history = list(pool.map(call, args))
+        result = c.call(node, "get", key)
+        final = int(result.split()[2])
+        assert legal(history, initial, final), history
+        return final
+
+    winners = [wave(leader, key, None) for key in range(3)]
+    c.kill(leader)
+    new = c.leader([i for i in range(3) if i != leader])
+    for key, prior in enumerate(winners):
+        assert wave(new, key, prior) == prior
+    c.start(leader)
+    c.kill(new)
+    # The rejoining replica has to learn the surviving voter's higher ballot.
+    last = c.leader([i for i in range(3) if i != new])
+    for key, prior in enumerate(winners):
+        assert c.call(last, "get", key) == f"OK {key} {prior} 0 false"
+
+for case in ("concurrent","invalid","failover","local","chosen","worker"):
     with tempfile.TemporaryDirectory() as root:
         c=Cluster(root,case=="worker")
         try:
-            if case=="invalid": invalid(c)
+            if case=="concurrent": concurrent(c)
+            elif case=="invalid": invalid(c)
             elif case=="failover": failover(c)
             elif case=="worker": worker(c)
             else: crash(c,case)

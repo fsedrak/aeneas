@@ -12,10 +12,7 @@ directory, in a shell with four free loopback ports, run the following.
 
 ```sh
 work=$(mktemp -d)
-rustc --edition 2021 --crate-type lib ../durable-pool/durable.rs -o "$work/libdurable.rlib"
-rustc --edition 2021 --crate-type lib replica.rs -o "$work/libreplica.rlib"
-rustc --edition 2021 node.rs --extern durable="$work/libdurable.rlib" \
-  --extern replica="$work/libreplica.rlib" -o "$work/node"
+rustc --edition 2021 replica.rs -o "$work/node"
 node="$work/node"
 group=127.0.0.1:43100,127.0.0.1:43101,127.0.0.1:43102
 worker=127.0.0.1:43103
@@ -54,7 +51,10 @@ kill "$(cat "$work/worker")" "$(cat "$work/pid0")" "$(cat "$work/pid1")" "$(cat 
 The response contains ID, original value, lease generation and completion
 flag. Retrying 7 keeps 42. A timeout or `NO_QUORUM` (exit 3) leaves the
 outcome uncertain. Retry with the same ID. Local `status` is diagnostic
-and may be stale. A `get` requires fresh majority confirmation.
+and may be stale. Each successful `get` now runs both quorum
+phases, with no additional job entry. This costs two peer scans and
+durable votes. It gives reads the same ordering point as writes, even if
+the leader has just recovered a previously unacknowledged command.
 Omit the worker list for storage-only runs or pass comma-separated
 worker addresses and a positive lease duration in milliseconds.
 
@@ -88,14 +88,60 @@ to Lean. The proof uses the A10 Rust decision for job replay.
   accepted, pending and completed IDs. `across_restarts` proves prefix
   preservation between successive states. `failover` preserves completed rows.
 
-The proof assumes honest peers, correct message identity and decoding,
-one owner per ballot, atomic durable storage, and the event ordering
-specified by the Lean trace. The Rust TCP driver, scheduler, codecs,
-file operations and clocks are outside extraction. The process tests
-exercise these assumptions. There is no proof of eventual election,
-wall-clock lease timing, client linearizability or exactly-once external
-side effects. Lease checks use sampled coordinator timestamps. Workers
-may run a job repeatedly.
+## Driver extraction and guarantees
+
+The binary and Charon both use `replica.rs` as their crate root. The
+`-distributed` pass follows the mutable context through LLBC reborrows,
+checks the local callee and switch operand, and emits both branches,
+returns, loop back edges and breaks in
+[ReplicaProgram](../../backends/lean/Aeneas/Concurrent/ReplicaProgram.lean).
+The supported fragment uses one mutable context per routine. Unrecognized
+calls and control shapes fail extraction. The nine routines cover the
+TCP listener, UDP worker, coordinator inbox, heartbeat, election poll,
+prepare and accept scans, campaign and client gate.
+
+### Eventual election
+
+[Driver](../../backends/lean/Aeneas/Concurrent/Driver.lean) evaluates the
+extracted control paths. `eventual_election` proves a leader is observed
+at or after stabilization under the explicit `Stable` contract. A candidate
+keeps polling, its timer advances between attempts and a fixed live majority
+including the candidate responds. There is a quiet interval without a
+competing proposer. A failed scan feeds observed promises back into the
+next ballot floor. Ballots must have space to advance and successful
+installation must be visible at the next poll. The retry proof allows the
+first attempt to encounter stale ballot information. Elections can stall
+under persistent interference or loss of a majority.
+
+### Linearizable reads and submissions
+
+[Linearizable](../../backends/lean/Aeneas/Concurrent/Linearizable.lean)
+builds a sequential execution from the longest completed prefix. Each
+invocation gets a unique ballot tag, so duplicate job IDs remain distinct
+calls. Ordered tags support concurrent calls, background leases and replies,
+and pending commands that a later leader adopts. A read tag has no effect
+on the job store. Every completed call returns the row at its own prefix.
+The response on the wire omits the expiry field.
+
+[Timed](../../backends/lean/Aeneas/Concurrent/Timed.lean) proves
+`client_linearizability` for finite `Schedule` histories. Prepare events
+occur after invocation. Successful replies pass the extracted client gate
+using a majority of durable acknowledgments. Intersection with a later
+prepare quorum forces increasing ballots between non-overlapping calls.
+`erasure` relates the tagged execution to the physical command log.
+Transport errors and timeouts are indeterminate outcomes, modeled as pending
+calls. Diagnostic `status` is excluded.
+
+### Assumptions
+
+The control-flow extraction treats operations on a context as effects.
+Their implementations still supply the I/O contracts. These include
+correct peer identity, codecs, RPC results, scan cursor advancement,
+ballot allocation, clock samples, worker dispatch, atomic disk writes,
+matching a reply to its invocation and reading back the committed log.
+The proofs assume these effects produce the described schedules.
+There is no verification of OS sockets, scheduling, filesystem behavior,
+wall-clock lease deadlines or exactly-once external side effects.
 
 Use a private trusted network. Membership checks provide no authentication.
 Keep the same ordered peer list and a separate persistent directory per ID.
@@ -108,7 +154,10 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs Rust tests and five local process scenarios.
+toolchains. `--runtime-only` runs Rust tests and six local process scenarios.
+The concurrency test checks six overlapping calls per batch against all
+legal serial orders, with three batches before failover and three after.
+Negative controls include a stale read, a fabricated value and an overwrite.
 `--proof-only` builds the proof, checks [examples](Examples.lean), audits
 axiom dependencies, regenerates Lean from LLBC and runs extraction and proof
 mutations. Run `../durable-pool/check.sh --proof-only` to regenerate and

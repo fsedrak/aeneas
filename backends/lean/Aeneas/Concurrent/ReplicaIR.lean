@@ -79,4 +79,18 @@ theorem rules_eq : extracted [.read,.decide,.sync,.reply] = model := by
   · funext j k
     simp [replica_core.prefer, gt_iff_lt]
 
+inductive Effect where
+  | more_peers | ping | receive_result | current_result | commit_result
+  | receive_tcp | dispatch | receive_udp | reply_udp | refresh | pulse | jobs
+  | expired | elect | clients | more | prepare_peer | accept_peer | prepare_loop
+  | accept_loop | promises | local_accept | accepted | install | serving | writing
+  | read_round | submit_round | answer_client
+  deriving DecidableEq
+
+inductive Code where
+  | stop | leave | again
+  | act (op : Effect) (next : Code)
+  | test (op : Effect) (yes no : Code)
+  | repeatBody (body next : Code)
+
 end Aeneas.Concurrent.Replica

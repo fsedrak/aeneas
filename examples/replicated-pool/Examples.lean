@@ -1,4 +1,4 @@
-import Aeneas.Concurrent.ReplicaEndToEnd
+import Aeneas.Concurrent.Timed
 open Aeneas.Std Aeneas.Concurrent.Replica
 
 def first : State Entry := promise (promise {} .a 3#u64) .b 3#u64
@@ -99,3 +99,140 @@ example : Trace {} accepted := by
 
 #print axioms publish
 #print axioms across_restarts
+
+open Aeneas.Concurrent.Replica.Driver Aeneas.Concurrent.Replica.Client
+
+example : Effect.install ∉ (phase true true false).1 := by decide
+example : Effect.answer_client ∉ (client true false true false).1 := by decide
+example : Effect.answer_client ∉ (client true true false true).1 := by decide
+example : Effect.elect ∉ (poll false false).1 := by decide
+example : Effect.elect ∈ (poll false true).1 := by decide
+example : Effect.elect ∉ (poll true true).1 := by decide
+
+def awake (t : Nat) : Sample where
+  leader := decide (0 < t)
+  elapsed := 650
+  voters := {}
+  floor := 0#u64
+  ballot := 3#u64
+
+example : Stable awake 0 650 (fun _ => True) := by
+  have due (n) : attempts 650 (awake n) ↔ n = 0 := by
+    simp [attempts,polling,awake]
+    split <;> simp_all
+    grind
+  constructor
+  · exact .inl ⟨trivial,trivial⟩
+  · exact fun _ _ => bounds .init
+  · exact fun _ _ => trivial
+  · intro n _
+    exact (by decide : 0#u64 < 3#u64)
+  · intro n _ skip off
+    simp [awake] at off
+    exact False.elim (skip ((due n).mpr off))
+  · intro n m _ lt a b
+    have := (due m).mp b
+    grind
+  · intro n m _ lt a b
+    have := (due m).mp b
+    grind
+  · intro n _ _ _
+    simp [awake]
+
+namespace ExampleHistory
+
+def req (_ : U64) : Request := ⟨7#u32,some (.submit 42#u32)⟩
+def h : History where
+  request := req
+  invoked b := b = 3#u64
+  completed := [3#u64]
+  start _ := 0
+  finish _ := 4
+  answer _ := {present := true,value := 42#u32}
+
+def u : Ledger := promise {} .a 3#u64
+def v := promise u .b 3#u64
+def w := propose v 3#u64 0#u64 [3#u64]
+def z := recordVote w .b 3#u64 w.logs
+def states : Nat → Ledger
+  | 0 => {}
+  | 1 => u
+  | 2 => v
+  | 3 => w
+  | _ => z
+
+theorem cert : Election impl v 3#u64 0#u64 := by
+  rw [correspondence]
+  have a : Receipt v .a 3#u64 0#u64 := ⟨le_rfl,by decide,.inl rfl,by simp [v,u,promise]⟩
+  have b : Receipt v .b 3#u64 0#u64 := ⟨le_rfl,by decide,.inl rfl,by simp [v,u,promise]⟩
+  exact ⟨⟨.a,a⟩,.inl ⟨⟨_,a,lt_irrefl _⟩,⟨_,b,lt_irrefl _⟩⟩⟩
+
+theorem fresh3 : impl.allow true 3#u64 0#u64 0#u64 := by
+  rw [correspondence]; unfold model; dsimp; decide
+
+theorem yes3 : impl.allow false 3#u64 3#u64 0#u64 := by
+  rw [correspondence]; unfold model; dsimp; decide
+
+def sample : Schedule h states 4 where
+  initial := rfl
+  step n lt := by
+    match n with
+    | 0 => exact .prepare (i := .a) fresh3
+    | 1 => exact .prepare (i := .b) fresh3
+    | 2 => exact .issue (xs := [3#u64]) yes3 cert
+    | 3 => exact .accept (i := .b) yes3 (.inr ⟨rfl,rfl⟩)
+    | _+4 => grind
+  tags := by
+    have a : Run h.invoked u := .prepare .init fresh3
+    have b : Run h.invoked v := .prepare a fresh3
+    have c : Run h.invoked w := .send b rfl yes3 cert
+    exact .accept c yes3 (.inr ⟨rfl,rfl⟩)
+  distinct := by simp [h]
+  prepare b mem := by
+    obtain ⟨c,sent,m⟩ := mem
+    have eq : b = 3#u64 := by
+      change b ∈ z.logs c at m
+      simp [z,w,v,u,recordVote,propose,promise] at m
+      exact m.2
+    subst b
+    have yes := fresh3
+    rw [correspondence] at yes ⊢
+    exact .inl ⟨⟨0,le_rfl,by decide,yes,rfl⟩,⟨1,by decide,by decide,yes,rfl⟩⟩
+  replies b := if b = 3#u64 then [.a,.b] else []
+  durable b i m := by
+    split at m
+    · subst b
+      simp at m
+      rcases m with rfl | rfl
+      · exact Or.inl (.inr ⟨rfl,rfl⟩)
+      · exact Or.inr ⟨rfl,rfl⟩
+    · contradiction
+  finished := by simp [h]
+  gate b m := by
+    obtain rfl := List.mem_singleton.mp m
+    refine ⟨true,?_⟩
+    dsimp only
+    rw [reply_gate]
+    simp [correspondence,model,majority]
+  readback b m := by
+    obtain rfl := List.mem_singleton.mp m
+    unfold recover
+    rw [replay_eq]
+    rfl
+
+example : Linearizable h := client_linearizability sample
+end ExampleHistory
+
+#print axioms tcp
+#print axioms udp
+#print axioms drain
+#print axioms heartbeats
+#print axioms scans
+#print axioms polling
+#print axioms install_gate
+#print axioms reply_gate
+#print axioms wins
+#print axioms eventual_election
+#print axioms Client.real_time
+#print axioms Client.erasure
+#print axioms Client.client_linearizability

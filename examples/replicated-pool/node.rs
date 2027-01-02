@@ -1,9 +1,9 @@
 //! Three durable voters, one candidate loop per process. The TCP peer
 //! network and client endpoint must be trusted and isolated.
-use durable::transport::{decode, packet};
-use durable::Record;
-use replica::storage::{read_terms, Store, ENTRY, MAX};
-use replica::{prefer, quorum, vote};
+use crate::durable::transport::{decode, packet};
+use crate::durable::{self, Record};
+use crate::storage::{read_terms, Store, ENTRY, MAX};
+use crate::{prefer, quorum, vote};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -217,55 +217,23 @@ impl Node {
         if !mine.yes {
             return false;
         }
-        let mut votes = [false; 3];
-        votes[self.me] = true;
-        let mut best = mine;
-        for i in 0..3 {
-            if i == self.me {
-                continue;
-            }
-            if let Some(r) = self.remote(i, PREPARE, b, &[]) {
-                if r.yes && r.high == b && r.accepted < b {
-                    votes[i] = true;
-                    if prefer(r.accepted, best.accepted) {
-                        best = r;
-                    }
-                }
-            }
-        }
-        if !majority(votes) {
-            return false;
-        }
-        let mut log = best.log;
-        let mut rows = replay(&log);
-        let mut send = false;
-        if let Some(cmd) = command {
-            if log.len() + ENTRY > MAX {
-                return false;
-            }
-            log.extend(frame(cmd));
-            send = apply(&mut rows, cmd);
-        }
-        if !respond(&self.state, ACCEPT, b, &log).yes {
-            return false;
-        }
-        #[cfg(replica_test)]
-        if command.is_some() {
-            cut("local");
-        }
-        let mut acks = [false; 3];
-        acks[self.me] = true;
-        for i in 0..3 {
-            if i == self.me || !votes[i] {
-                continue;
-            }
-            if let Some(r) = self.remote(i, ACCEPT, b, &log) {
-                acks[i] = r.yes && r.high == b && r.accepted == b;
-            }
-        }
-        if !majority(acks) {
-            return false;
-        }
+        let mut r = Round {
+            node: self,
+            b,
+            command,
+            best: mine,
+            votes: [false; 3],
+            acks: [false; 3],
+            cursor: 0,
+            send: false,
+            rows: BTreeMap::new(),
+            committed: false,
+        };
+        r.votes[r.node.me] = true;
+        campaign(&mut r);
+        r.committed
+    }
+    fn publish(&mut self, b: u64, command: Option<Event>, rows: BTreeMap<u32, Record>, send: bool) {
         #[cfg(replica_test)]
         if command.is_some() {
             cut("chosen");
@@ -279,22 +247,18 @@ impl Node {
                 .socket
                 .send_to(&packet(false, id, r.1, r.2), self.workers[i as usize]);
         }
-        true
     }
     fn heartbeat(&mut self) -> bool {
         let Some(b) = self.leader else { return false };
-        let mut ok = [false; 3];
-        ok[self.me] = respond(&self.state, PING, b, &[]).yes;
-        let mut behind = false;
-        for i in 0..3 {
-            if i == self.me {
-                continue;
-            }
-            if let Some(r) = self.remote(i, PING, b, &[]) {
-                ok[i] = r.yes;
-                behind |= !r.yes && r.high <= b;
-            }
-        }
+        let mut beat = Beat {
+            node: self,
+            b,
+            ok: [false; 3],
+            behind: false,
+            cursor: 0,
+        };
+        heartbeat_loop(&mut beat);
+        let Beat { ok, behind, .. } = beat;
         if !ok[self.me] || !majority(ok) || self.observed > b {
             self.leader = None;
             return false;
@@ -314,18 +278,16 @@ impl Node {
                 if leader { "leader" } else { "follower" },
                 g.disk.log().len() / ENTRY
             )
-        } else if self.leader.is_none()
-            || (if op == SUBMIT {
-                !self.round(Some((id, (0, v, 0, 0, 0))))
-            } else {
-                !self.heartbeat()
-            })
-        {
-            "NO_QUORUM".into()
-        } else if let Some(row) = self.rows.get(&id) {
-            format!("OK {id} {} {} {}", row.1, row.2, row.4)
         } else {
-            "ABSENT".into()
+            let mut req = Request {
+                node: self,
+                id,
+                v,
+                op,
+                result: "NO_QUORUM".into(),
+            };
+            transact(&mut req);
+            req.result
         };
         let _ = writeln!(s, "{msg}");
     }
@@ -333,23 +295,14 @@ impl Node {
         if self.leader.is_none() || self.workers.is_empty() {
             return;
         }
-        let mut buf = [0; 17];
-        for _ in 0..32 {
-            let Ok((len, peer)) = self.socket.recv_from(&mut buf) else {
-                break;
-            };
-            if !self.workers.contains(&peer) {
-                continue;
-            }
-            if let Some((id, v, t)) = decode(&buf[..len], true) {
-                let cmd = (2, v, t, now(), 0);
-                if let Some(&r) = self.rows.get(&id) {
-                    if !r.4 && durable::transition(r, cmd).0 .4 {
-                        self.round(Some((id, cmd)));
-                        return;
-                    }
-                }
-            }
+        let mut inbox = Inbox {
+            node: self,
+            left: 32,
+            cmd: None,
+        };
+        inbox_loop(&mut inbox);
+        if inbox.cmd.is_some() {
+            return;
         }
         let time = now();
         if let Some((&id, r)) = self
@@ -380,7 +333,7 @@ fn group(s: &str) -> Peers {
     assert!(p.iter().all(|a| a.port() != 0 && !a.ip().is_unspecified()));
     p
 }
-fn main() -> io::Result<()> {
+pub fn start() -> io::Result<()> {
     let a: Vec<_> = env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("status" | "get" | "submit") => {
@@ -423,16 +376,12 @@ fn main() -> io::Result<()> {
         Some("worker") => {
             let peers = group(&a[3]);
             let socket = UdpSocket::bind(&a[2])?;
-            let mut buf = [0; 17];
-            loop {
-                let (n, source) = socket.recv_from(&mut buf)?;
-                if peers.contains(&source) {
-                    if let Some(req) = decode(&buf[..n], false) {
-                        let (id, v, t) = durable::respond(req);
-                        let _ = socket.send_to(&packet(true, id, v, t), source);
-                    }
-                }
-            }
+            worker_loop(&mut Worker {
+                socket,
+                peers,
+                buf: [0; 17],
+                pending: None,
+            })
         }
         Some("init" | "serve") => {
             let me = a[2].parse::<usize>().unwrap();
@@ -462,16 +411,15 @@ fn main() -> io::Result<()> {
             let shared = state.clone();
             let membership = cluster.clone();
             thread::spawn(move || {
-                for s in listener.incoming().flatten() {
-                    let local = shared.clone();
-                    let sender = tx.clone();
-                    let cfg = membership.clone();
-                    thread::spawn(move || {
-                        let _ = serve(s, local, &cfg, sender);
-                    });
-                }
+                listen_loop(&mut Listener {
+                    listener,
+                    shared,
+                    tx,
+                    membership,
+                    pending: None,
+                })
             });
-            let mut node = Node {
+            let node = Node {
                 me,
                 peers,
                 cluster,
@@ -483,34 +431,320 @@ fn main() -> io::Result<()> {
                 workers,
                 lease,
             };
-            let mut pulse = Instant::now();
-            let timeout = Duration::from_millis(650 + 300 * me as u64);
-            loop {
-                let (high, elapsed) = {
-                    let s = node.state.lock().unwrap();
-                    (read_terms(&s.disk).0, s.contact.elapsed())
-                };
-                if node.leader.is_some_and(|b| b != high) {
-                    node.leader = None;
-                }
-                if node.leader.is_some() {
-                    if pulse.elapsed() >= Duration::from_millis(130) {
-                        node.heartbeat();
-                        pulse = Instant::now();
-                    }
-                    node.tick();
-                } else if elapsed >= timeout {
-                    node.round(None);
-                    pulse = Instant::now();
-                }
-                if let Ok(request) = rx.recv_timeout(Duration::from_millis(12)) {
-                    node.client(request);
-                }
-            }
+            election_loop(&mut Driver {
+                node,
+                rx,
+                pulse: Instant::now(),
+                timeout: Duration::from_millis(650 + 300 * me as u64),
+            })
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "see examples/replicated-pool/README.md",
         )),
+    }
+}
+
+// Each loop has one mutable I/O context. Guards consume the result of
+// the immediately preceding operation on that same context.
+struct Listener {
+    listener: TcpListener,
+    shared: Shared,
+    tx: mpsc::Sender<Client>,
+    membership: Vec<u8>,
+    pending: Option<TcpStream>,
+}
+fn receive_tcp(l: &mut Listener) -> bool {
+    l.pending = l.listener.accept().ok().map(|v| v.0);
+    l.pending.is_some()
+}
+fn dispatch(l: &mut Listener) {
+    let s = l.pending.take().unwrap();
+    let local = l.shared.clone();
+    let sender = l.tx.clone();
+    let cfg = l.membership.clone();
+    thread::spawn(move || {
+        let _ = serve(s, local, &cfg, sender);
+    });
+}
+fn listen_loop(l: &mut Listener) -> ! {
+    loop {
+        if receive_tcp(l) {
+            dispatch(l);
+        }
+    }
+}
+struct Worker {
+    socket: UdpSocket,
+    peers: Peers,
+    buf: [u8; 17],
+    pending: Option<(SocketAddr, (u32, u32, u32))>,
+}
+fn receive_udp(w: &mut Worker) -> bool {
+    let Ok((n, source)) = w.socket.recv_from(&mut w.buf) else {
+        return false;
+    };
+    if !w.peers.contains(&source) {
+        return false;
+    }
+    w.pending = decode(&w.buf[..n], false).map(|req| (source, req));
+    w.pending.is_some()
+}
+fn reply_udp(w: &mut Worker) {
+    let (source, req) = w.pending.take().unwrap();
+    let (id, v, t) = durable::respond(req);
+    let _ = w.socket.send_to(&packet(true, id, v, t), source);
+}
+fn worker_loop(w: &mut Worker) -> ! {
+    loop {
+        if receive_udp(w) {
+            reply_udp(w);
+        }
+    }
+}
+
+struct Driver {
+    node: Node,
+    rx: mpsc::Receiver<Client>,
+    pulse: Instant,
+    timeout: Duration,
+}
+fn refresh(d: &mut Driver) -> bool {
+    let high = read_terms(&d.node.state.lock().unwrap().disk).0;
+    if d.node.leader != Some(high) {
+        d.node.leader = None;
+    }
+    d.node.leader.is_some()
+}
+fn expired(d: &mut Driver) -> bool {
+    d.node.state.lock().unwrap().contact.elapsed() >= d.timeout
+}
+fn elect(d: &mut Driver) {
+    d.node.round(None);
+    d.pulse = Instant::now();
+}
+fn pulse(d: &mut Driver) {
+    if d.pulse.elapsed() >= Duration::from_millis(130) {
+        d.node.heartbeat();
+        d.pulse = Instant::now();
+    }
+}
+fn jobs(d: &mut Driver) {
+    d.node.tick();
+}
+fn clients(d: &mut Driver) {
+    if let Ok(request) = d.rx.recv_timeout(Duration::from_millis(12)) {
+        d.node.client(request);
+    }
+}
+fn election_loop(d: &mut Driver) -> ! {
+    loop {
+        if refresh(d) {
+            pulse(d);
+            jobs(d);
+        } else if expired(d) {
+            elect(d);
+        }
+        clients(d);
+    }
+}
+
+struct Round<'a> {
+    node: &'a mut Node,
+    b: u64,
+    command: Option<Event>,
+    best: Response,
+    votes: [bool; 3],
+    acks: [bool; 3],
+    cursor: usize,
+    send: bool,
+    rows: BTreeMap<u32, Record>,
+    committed: bool,
+}
+fn more(r: &mut Round) -> bool {
+    r.cursor < 3
+}
+fn prepare_peer(r: &mut Round) {
+    let i = r.cursor;
+    r.cursor += 1;
+    if i == r.node.me {
+        return;
+    }
+    if let Some(v) = r.node.remote(i, PREPARE, r.b, &[]) {
+        if v.yes && v.high == r.b && v.accepted < r.b {
+            r.votes[i] = true;
+            if prefer(v.accepted, r.best.accepted) {
+                r.best = v;
+            }
+        }
+    }
+}
+fn promises(r: &mut Round) -> bool {
+    majority(r.votes)
+}
+fn local_accept(r: &mut Round) -> bool {
+    let log = &mut r.best.log;
+    r.rows = replay(log);
+    if let Some(cmd) = r.command {
+        if log.len() + ENTRY > MAX {
+            return false;
+        }
+        log.extend(frame(cmd));
+        r.send = apply(&mut r.rows, cmd);
+    }
+    if !respond(&r.node.state, ACCEPT, r.b, log).yes {
+        return false;
+    }
+    #[cfg(replica_test)]
+    if r.command.is_some() {
+        cut("local");
+    }
+    r.acks[r.node.me] = true;
+    r.cursor = 0;
+    true
+}
+fn accept_peer(r: &mut Round) {
+    let i = r.cursor;
+    r.cursor += 1;
+    if i == r.node.me || !r.votes[i] {
+        return;
+    }
+    if let Some(v) = r.node.remote(i, ACCEPT, r.b, &r.best.log) {
+        r.acks[i] = v.yes && v.high == r.b && v.accepted == r.b;
+    }
+}
+fn accepted(r: &mut Round) -> bool {
+    majority(r.acks)
+}
+fn install(r: &mut Round) {
+    r.node
+        .publish(r.b, r.command, std::mem::take(&mut r.rows), r.send);
+    r.committed = true;
+}
+fn prepare_loop(r: &mut Round) {
+    while more(r) {
+        prepare_peer(r);
+    }
+}
+fn accept_loop(r: &mut Round) {
+    while more(r) {
+        accept_peer(r);
+    }
+}
+fn campaign(r: &mut Round) {
+    prepare_loop(r);
+    if promises(r) {
+        if local_accept(r) {
+            accept_loop(r);
+            if accepted(r) {
+                install(r);
+            }
+        }
+    }
+}
+
+struct Request<'a> {
+    node: &'a mut Node,
+    id: u32,
+    v: u32,
+    op: u8,
+    result: String,
+}
+fn serving(q: &mut Request) -> bool {
+    q.node.leader.is_some()
+}
+fn writing(q: &mut Request) -> bool {
+    q.op == SUBMIT
+}
+fn submit_round(q: &mut Request) -> bool {
+    q.node.round(Some((q.id, (0, q.v, 0, 0, 0))))
+}
+fn read_round(q: &mut Request) -> bool {
+    q.node.round(None)
+}
+fn answer_client(q: &mut Request) {
+    q.result = if let Some(row) = q.node.rows.get(&q.id) {
+        format!("OK {} {} {} {}", q.id, row.1, row.2, row.4)
+    } else {
+        "ABSENT".into()
+    };
+}
+fn transact(q: &mut Request) {
+    if serving(q) {
+        if writing(q) {
+            if submit_round(q) {
+                answer_client(q);
+            }
+        } else if read_round(q) {
+            answer_client(q);
+        }
+    }
+}
+
+struct Beat<'a> {
+    node: &'a mut Node,
+    b: u64,
+    ok: [bool; 3],
+    behind: bool,
+    cursor: usize,
+}
+fn more_peers(h: &mut Beat) -> bool {
+    h.cursor < 3
+}
+fn ping(h: &mut Beat) {
+    let i = h.cursor;
+    h.cursor += 1;
+    if i == h.node.me {
+        h.ok[i] = respond(&h.node.state, PING, h.b, &[]).yes;
+    } else if let Some(r) = h.node.remote(i, PING, h.b, &[]) {
+        h.ok[i] = r.yes;
+        h.behind |= !r.yes && r.high <= h.b;
+    }
+}
+fn heartbeat_loop(h: &mut Beat) {
+    while more_peers(h) {
+        ping(h);
+    }
+}
+
+struct Inbox<'a> {
+    node: &'a mut Node,
+    left: usize,
+    cmd: Option<Event>,
+}
+fn receive_result(t: &mut Inbox) -> bool {
+    if t.left == 0 {
+        return false;
+    }
+    t.left -= 1;
+    let mut buf = [0; 17];
+    let Ok((len, peer)) = t.node.socket.recv_from(&mut buf) else {
+        return false;
+    };
+    t.cmd = None;
+    if t.node.workers.contains(&peer) {
+        if let Some((id, v, token)) = decode(&buf[..len], true) {
+            let cmd = (2, v, token, now(), 0);
+            if let Some(&r) = t.node.rows.get(&id) {
+                if !r.4 && durable::transition(r, cmd).0 .4 {
+                    t.cmd = Some((id, cmd));
+                }
+            }
+        }
+    }
+    true
+}
+fn current_result(t: &mut Inbox) -> bool {
+    t.cmd.is_some()
+}
+fn commit_result(t: &mut Inbox) {
+    t.node.round(t.cmd);
+}
+fn inbox_loop(t: &mut Inbox) {
+    while receive_result(t) {
+        if current_result(t) {
+            commit_result(t);
+            break;
+        }
     }
 }

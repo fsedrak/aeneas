@@ -10,7 +10,7 @@ from pool_fixture import BIN, LEAN, MOD, run
 from llbc_fixture import renumber
 
 SRC = (HERE/"replica.rs").read_text()
-MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd"]
+MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed"]
 
 
 def change(old, new):
@@ -19,11 +19,18 @@ def change(old, new):
     return SRC.replace(old,new)
 
 
-def extract(base, name, src, mode="same"):
+NODE = (HERE/"node.rs").read_text()
+
+
+def extract(base, name, src, mode="same", driver=NODE):
     path = base/name
     dest = path/MOD
     dest.mkdir(parents=True)
     (path/"replica.rs").write_text(src)
+    (path/"node.rs").write_text(driver)
+    (base/"durable-pool").mkdir(exist_ok=True)
+    for file in ("durable.rs", "transport.rs"):
+        (base/"durable-pool"/file).write_bytes((HERE.parent/"durable-pool"/file).read_bytes())
     for file in ("storage.rs","runtime.rs"):
         (path/file).write_bytes((HERE/file).read_bytes())
     run(path,"charon","rustc","--preset=aeneas","--no-dedup-serialized-ast",
@@ -37,6 +44,8 @@ def extract(base, name, src, mode="same"):
             raise RuntimeError("emitted a partial program")
         print("Rejected",name)
         return
+    if mode == "driver":
+        return path
     run(path,"diff","-u",LEAN/MOD/"ReplicaProgram.lean",dest/"ReplicaProgram.lean")
     if mode == "same":
         run(path,"diff","-u",LEAN/MOD/"ReplicaCore.lean",dest/"ReplicaCore.lean")
@@ -83,6 +92,27 @@ def check(base):
         ("inverse_ack","    ack\n","    !ack\n"),
     ]:
         extract(base,name,change(a,b),"reject")
+    renamed = NODE.replace("loop(d:", "loop(ctx:")
+    for name in ("refresh","pulse","jobs","expired","elect","clients"):
+        renamed = renamed.replace(f"{name}(d)", f"{name}(ctx)")
+    extract(base,"context_names",SRC,driver=renamed)
+    extract(base,"unknown_effect",SRC,"reject",
+            NODE.replace("clients(d);","clients(d); std::thread::yield_now();"))
+    for name,a,b in [
+        ("no_ping","ping(h);",""),
+        ("lost_reply","commit_result(t);",""),
+        ("tcp_drop","dispatch(l);",""),
+        ("udp_replay","reply_udp(w);","reply_udp(w); reply_udp(w);"),
+        ("no_election","elect(d);",""),
+        ("no_clients","clients(d);",""),
+        ("early_install","prepare_loop(r);","install(r); prepare_loop(r);"),
+        ("skip_promise","if promises(r)","if accepted(r)"),
+        ("swapped_rpc","accept_peer(r);","prepare_peer(r);"),
+        ("unsafe_read","if read_round(q)","if serving(q)"),
+    ]:
+        assert NODE.count(a)==1, a
+        path=extract(base,name,SRC,"driver",NODE.replace(a,b))
+        verify(path,("Driver","error:"))
     verify(base/"original")
     for name,a,b in [
         ("minority","(a & b) | (b & c) | (a & c)","a | b | c"),

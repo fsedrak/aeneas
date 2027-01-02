@@ -20,7 +20,147 @@ type origin =
   | Ack
   | Unit
 
+(* Lower the normal control flow of the driver's single-context routines.
+   Preserve both switch arms, early returns and the innermost back edge.
+   The effect implementations remain at the I/O boundary. *)
+let controls (c : crate) =
+  let lookup n = BatchPool.find c ("node::" ^ n) in
+  let effects =
+    [
+      "more_peers";
+      "ping";
+      "receive_result";
+      "current_result";
+      "commit_result";
+      "receive_tcp";
+      "dispatch";
+      "receive_udp";
+      "reply_udp";
+      "refresh";
+      "expired";
+      "pulse";
+      "jobs";
+      "elect";
+      "clients";
+      "more";
+      "prepare_peer";
+      "accept_peer";
+      "prepare_loop";
+      "accept_loop";
+      "local_accept";
+      "promises";
+      "accepted";
+      "install";
+      "serving";
+      "writing";
+      "read_round";
+      "submit_round";
+      "answer_client";
+    ]
+  in
+  let ids = List.map (fun n -> ((lookup n).def_id, n)) effects in
+  let lower n =
+    let f = lookup n in
+    let fail msg = reject f.item_meta.span (n ^ ": " ^ msg) in
+    (match f.signature.inputs with
+    | [ TRef (_, TAdt _, _) ] -> ()
+    | _ -> fail "expected one driver context");
+    let clean xs =
+      List.filter
+        (fun (s : statement) ->
+          match s.kind with
+          | StorageLive _ | StorageDead _ | Borrowck _ -> false
+          | Assign (p, Aggregate (AggregatedAdt (t, None, None), []))
+            when local s.span p = LocalId.zero && BatchPool.is_tuple c t.id ->
+              false
+          | _ -> true)
+        xs
+    in
+    let rec emit loop (xs : statement list) tail =
+      match xs with
+      | [] -> tail
+      | [ { kind = Return; _ } ] -> ".stop"
+      | [ { kind = Continue 0; _ } ] when loop -> ".again"
+      | [ { kind = Break 0; _ } ] when loop -> ".leave"
+      | { kind = Loop b; _ } :: rest when not loop ->
+          Printf.sprintf "(.repeatBody %s %s)"
+            (emit true (clean b.statements) ".stop")
+            (emit false rest tail)
+      | {
+          kind =
+            Assign
+              (tmp, RvRef ({ kind = PlaceProjection (ctx, Deref); _ }, _, _));
+          span;
+          _;
+        }
+        :: {
+             kind =
+               Call
+                 ( {
+                     func = FnOpRegular { kind = Fun id; _ };
+                     args = [ Move arg ];
+                     safety = Inherit;
+                   },
+                   dst,
+                   _ );
+             _;
+           }
+        :: rest
+        when local span ctx = LocalId.of_int 1
+             && local span tmp = local span arg
+             && LocalId.to_int (local span tmp) > 1
+             && LocalId.to_int (local span dst) > 1 -> (
+          let op =
+            match List.assoc_opt id ids with
+            | Some op -> op
+            | None -> fail "unknown driver effect"
+          in
+          let fn = lookup op in
+          if fn.signature.is_unsafe then fail "unsafe driver effect";
+          match rest with
+          | {
+              kind =
+                Switch
+                  ( {
+                      scrutinee = SwitchValue (Move p);
+                      branches = [ ({ kind = CBool bit; _ }, one) ];
+                      fallback = Some other;
+                    },
+                    bs );
+              _;
+            }
+            :: after
+            when List.length bs = 2 && local span p = local span dst ->
+              let next = emit loop after tail in
+              let arm k =
+                emit loop
+                  (clean (List.nth bs (BranchId.to_int k)).statements)
+                  next
+              in
+              let yes, no = if bit then (one, other) else (other, one) in
+              Printf.sprintf "(.test .%s %s %s)" op (arm yes) (arm no)
+          | _ -> Printf.sprintf "(.act .%s %s)" op (emit loop rest tail))
+      | s :: _ -> reject s.span (n ^ ": unexpected driver control or operands")
+    in
+    Printf.sprintf "def %s : Code := %s" n
+      (emit false (clean (body f).body.statements) ".stop")
+  in
+  List.map lower
+    [
+      "heartbeat_loop";
+      "inbox_loop";
+      "listen_loop";
+      "worker_loop";
+      "election_loop";
+      "prepare_loop";
+      "accept_loop";
+      "campaign";
+      "transact";
+    ]
+  |> String.concat "\n"
+
 let project (c : crate) =
+  let driver = controls c in
   let find = BatchPool.find c in
   let vote = find "vote"
   and advance = find "advance"
@@ -113,9 +253,12 @@ public import Aeneas.Concurrent.ReplicaIR
 @[expose] public section
 namespace extracted_replica
 def program : List Aeneas.Concurrent.Replica.Op := [%s, .reply]
+open Aeneas.Concurrent.Replica
+%s
 end extracted_replica
 |}
-          (String.concat ", " (List.rev !effects)))
+          (String.concat ", " (List.rev !effects))
+          driver)
   in
   ( BatchPool.core
       ~additional:[ ("quorum", quorum); ("prefer", prefer) ]
