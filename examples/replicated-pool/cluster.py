@@ -293,6 +293,48 @@ def peer_rpc(c):
     assert send(1,1200)==response(1,1200,900,large)
 
 
+def peer_race(c):
+    """Two live callbacks compete for the same ballot on one voter."""
+    import struct
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    c.start(0)
+    wait(lambda: c.call(0,"status"))
+    host,port=c.addr[0].split(":")
+    group=("v2|["+", ".join(c.addr[:3])+"]|").encode()+bytes([0])
+
+    def rpc(op,b,body=b"",barrier=None):
+        request=struct.pack(">BQ",op,b)+group+struct.pack(">I",len(body))+body
+        with socket.create_connection((host,int(port)),timeout=4) as conn:
+            conn.sendall(request)
+            if barrier is not None:
+                barrier.wait(timeout=3)
+            conn.shutdown(socket.SHUT_WR)
+            with conn.makefile("rb") as stream:
+                response=stream.read()
+        assert response.startswith(request)
+        header=response[len(request):len(request)+21]
+        yes,h,l,n=struct.unpack(">BQQI",header)
+        payload=response[len(request)+21:]
+        assert len(payload)==n
+        return yes,h,l,payload
+
+    # Reserve ballots well above this isolated voter's election attempts.
+    ballot=3000000
+    assert rpc(1,ballot)==(1,ballot,0,b"")
+    logs=[struct.pack(">IBIIQQ",7,0,v,0,0,0) for v in (42,99)]
+    gate=Barrier(2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending=[pool.submit(rpc,2,ballot,log,gate) for log in logs]
+        answers=[f.result() for f in pending]
+    assert sorted(answers)==[(0,ballot,ballot,b""),(1,ballot,ballot,b"")],answers
+    winner=logs[answers.index((1,ballot,ballot,b""))]
+    c.kill(0)
+    c.start(0)
+    wait(lambda: c.call(0,"status"))
+    assert rpc(1,2*ballot)==(1,2*ballot,ballot,winner)
+
+
 def malformed_reply(c, mismatch=False):
     """A peer supplying an illegal accept payload cannot complete a round."""
     import struct
@@ -483,11 +525,12 @@ def server_connections(c):
     assert c.call(leader,"get",901) == "OK 901 37 0 false"
 
 
-for case in ("server_connections","retry_outage","retry_local","retry_chosen","retry_bad_peer","crossed_reply","malformed_reply","peer_rpc","concurrent","invalid","failover","local","chosen","worker"):
+for case in ("peer_race","server_connections","retry_outage","retry_local","retry_chosen","retry_bad_peer","crossed_reply","malformed_reply","peer_rpc","concurrent","invalid","failover","local","chosen","worker"):
     with tempfile.TemporaryDirectory() as root:
         c=Cluster(root,case=="worker")
         try:
-            if case=="server_connections": server_connections(c)
+            if case=="peer_race": peer_race(c)
+            elif case=="server_connections": server_connections(c)
             elif case=="retry_outage": retry_outage(c)
             elif case=="retry_bad_peer": retry_bad_peer(c)
             elif case in ("retry_local","retry_chosen"): retry_crash(c,case[6:])

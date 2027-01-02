@@ -1253,3 +1253,244 @@ mod server_tests {
         );
     }
 }
+
+mod peer_tests {
+    use super::*;
+    use adapters::{Count, Input};
+    use server::Connection;
+    use std::collections::VecDeque;
+
+    // Use the real Store, with scripted socket results and a lock-order oracle.
+    struct Voter {
+        disk: Store,
+        held: bool,
+        events: Vec<&'static str>,
+        writes: VecDeque<Count>,
+        sent: Vec<u8>,
+        close: bool,
+    }
+    impl adapters::Source for Voter {
+        fn get(&mut self) -> Input {
+            panic!("callback read past EOF")
+        }
+    }
+    impl adapters::Sink for Voter {
+        fn put(&mut self, buf: &[u8]) -> Count {
+            assert!(!self.held);
+            self.events.push("write");
+            let result = self.writes.pop_front().unwrap_or(Count::Wrote(buf.len()));
+            if let Count::Wrote(n) = result {
+                if n <= buf.len() {
+                    self.sent.extend_from_slice(&buf[..n]);
+                }
+            }
+            result
+        }
+    }
+    impl adapters::Socket for Voter {
+        fn close_write(&mut self) -> bool {
+            assert!(!self.held);
+            self.events.push("close");
+            self.close
+        }
+    }
+    impl peer::Device for Voter {
+        fn read_timeout(&mut self, _: u64) -> bool {
+            unreachable!()
+        }
+        fn write_timeout(&mut self, _: u64) -> bool {
+            unreachable!()
+        }
+        fn nodelay(&mut self, _: bool) -> bool {
+            unreachable!()
+        }
+        fn client(&mut self, _: u8, _: u32, _: u32) -> bool {
+            unreachable!()
+        }
+        fn lock_terms(&mut self) -> (u64, u64) {
+            assert!(!self.held);
+            self.held = true;
+            self.events.push("lock");
+            read_terms(&self.disk)
+        }
+        fn persist(&mut self, h: u64, l: u64, log: &[u8]) {
+            assert!(self.held);
+            self.events.push("save");
+            save(&mut self.disk, h, l, log);
+        }
+        fn contact(&mut self) {
+            assert!(self.held);
+            self.events.push("contact");
+        }
+        fn snapshot(&mut self) -> Vec<u8> {
+            assert!(self.held);
+            self.events.push("snapshot");
+            self.disk.log().to_vec()
+        }
+        fn unlock(&mut self) {
+            assert!(self.held);
+            self.held = false;
+            self.events.push("unlock");
+        }
+    }
+    fn open(root: &std::path::Path) -> peer::Session<Voter> {
+        peer::Session(Voter {
+            disk: Store::open(root.into(), vec![3]),
+            held: false,
+            events: vec![],
+            writes: VecDeque::new(),
+            sent: vec![],
+            close: true,
+        })
+    }
+    fn call(v: &mut peer::Session<Voter>, op: u8, b: u64, body: &[u8], ok: bool) -> Vec<u8> {
+        v.0.events.clear();
+        v.0.sent.clear();
+        let h = wire::request(op, b);
+        let n = wire::length(body.len() as u32);
+        let request = framing::encode_request(&h, b"group", &n, body);
+        assert_eq!(v.peer(&request, &h, &n, body), ok);
+        assert!(!v.0.held);
+        request
+    }
+    #[test]
+    fn round_and_rejections() {
+        let mut v = open(&dir("peer-round"));
+        let log = [1; 29];
+        for (op, b, body, ack, h, l) in [
+            (1, 7, &[][..], true, 7, 0),
+            (2, 8, &log, false, 7, 0),
+            (2, 7, &log, true, 7, 7),
+            (2, 7, &[2; 29], false, 7, 7),
+            (1, 6, &[], false, 7, 7),
+            (3, 7, &[], true, 7, 7),
+            (1, u64::MAX, &[], true, u64::MAX, 7),
+            (3, 7, &[], false, u64::MAX, 7),
+        ] {
+            let request = call(&mut v, op, b, body, true);
+            let mut order = vec!["lock"];
+            if op != 3 {
+                order.push("save");
+            }
+            if ack {
+                order.push("contact");
+            }
+            if ack && op == 1 {
+                order.push("snapshot");
+            }
+            order.extend(["unlock", "write", "close"]);
+            assert_eq!(v.0.events, order);
+            let payload = if ack && op == 1 && l != 0 {
+                &log[..]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                v.0.sent,
+                framing::encode_reply(
+                    &request,
+                    &wire::response(ack as u8, h, l, payload.len() as u32),
+                    payload
+                )
+            );
+            assert_eq!(read_terms(&v.0.disk), (h, l));
+        }
+        assert_eq!(v.0.disk.log(), log);
+    }
+    #[test]
+    fn reject_before_lock() {
+        let mut v = open(&dir("peer-reject"));
+        for op in 0..=255 {
+            if !(1..=3).contains(&op) {
+                call(&mut v, op, 1, &[], false);
+                assert!(v.0.events.is_empty());
+            }
+        }
+        for op in 1..=3 {
+            call(&mut v, op, 0, &[], false);
+            assert!(v.0.events.is_empty());
+        }
+        for op in [1, 3] {
+            call(&mut v, op, 1, &[0; 29], false);
+            assert!(v.0.events.is_empty());
+        }
+        for n in 1..=58 {
+            if n % 29 != 0 {
+                call(&mut v, 2, 1, &vec![0; n], false);
+                assert!(v.0.events.is_empty());
+            }
+        }
+        for i in 0..4 {
+            for tag in 3..=255 {
+                let mut log = [0; 116];
+                log[29 * i + 4] = tag;
+                call(&mut v, 2, 1, &log, false);
+                assert!(v.0.events.is_empty());
+            }
+        }
+        call(&mut v, 2, 1, &vec![0; storage::MAX + 29], false);
+        let head = wire::request(2, 1);
+        let len = wire::length(29);
+        for i in 0..9 {
+            assert!(!v.peer(&[], &head[..i], &len, &[0; 29]));
+        }
+        for i in 0..4 {
+            assert!(!v.peer(&[], &head, &len[..i], &[0; 29]));
+        }
+        assert!(!v.peer(&[], &head, &len, &[]));
+        assert!(v.0.events.is_empty());
+    }
+    #[test]
+    fn lost_ack_survives_restart() {
+        let root = dir("peer-restart");
+        for b in 1..=5 {
+            let mut v = open(&root);
+            call(&mut v, 1, b, &[], true);
+            let mut log = [0; 29];
+            log[0] = b as u8;
+            v.0.writes = match b {
+                1 => [Count::Failed].into(),
+                2 => [Count::Wrote(0)].into(),
+                3 => [Count::Wrote(1), Count::Interrupted, Count::Failed].into(),
+                4 => [Count::Wrote(999)].into(),
+                _ => {
+                    v.0.close = false;
+                    VecDeque::new()
+                }
+            };
+            let req = call(&mut v, 2, b, &log, false);
+            let expected = framing::encode_reply(&req, &wire::response(1, b, b, 0), &[]);
+            assert_eq!(
+                v.0.sent,
+                &expected[..match b {
+                    3 => 1,
+                    5 => expected.len(),
+                    _ => 0,
+                }]
+            );
+            assert_eq!(v.0.events.contains(&"close"), b == 5);
+            drop(v);
+            let mut reopened = open(&root);
+            assert_eq!(read_terms(&reopened.0.disk), (b, b));
+            assert_eq!(reopened.0.disk.log(), log);
+            call(&mut reopened, 2, b, &[2; 29], true);
+            assert_eq!(reopened.0.disk.log(), log);
+            assert!(!reopened.0.events.contains(&"contact"));
+        }
+    }
+    #[test]
+    fn split_every_reply_byte() {
+        let mut v = open(&dir("peer-split"));
+        call(&mut v, 1, 7, &[], true);
+        call(&mut v, 2, 7, &[], true);
+        for n in 1..39 {
+            v.0.writes = [Count::Interrupted, Count::Wrote(n), Count::Interrupted].into();
+            let req = call(&mut v, 3, 7, &[], true);
+            assert_eq!(
+                v.0.sent,
+                framing::encode_reply(&req, &wire::response(1, 7, 7, 0), &[])
+            );
+            assert!(v.0.writes.is_empty());
+        }
+    }
+}

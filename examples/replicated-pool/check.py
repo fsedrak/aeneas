@@ -12,7 +12,7 @@ from pool_fixture import BIN, LEAN, MOD, run
 from llbc_fixture import renumber
 
 SRC = (HERE/"replica.rs").read_text()
-MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof", "Bindings", "SinkProof", "BridgeProof", "SocketProof", "TcpProof", "Ingress", "IngressProof"]
+MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof", "Bindings", "SinkProof", "BridgeProof", "SocketProof", "TcpProof", "Ingress", "IngressProof", "Callback", "PeerProof"]
 
 
 def change(old, new):
@@ -22,6 +22,7 @@ def change(old, new):
 
 
 NATIVE = (HERE/"native.rs").read_text()
+PEER = (HERE/"peer.rs").read_text()
 SERVER = (HERE/"server.rs").read_text()
 TCP = (HERE/"tcp.rs").read_text()
 BRIDGE = (HERE/"bridge.rs").read_text()
@@ -99,12 +100,13 @@ def check_native(base):
 
 
 def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=PORT,
-            native=NATIVE, mismatch=None):
+            native=NATIVE, mismatch=None, peer=PEER):
     path = base/name
     dest = path/MOD
     dest.mkdir(parents=True)
     (path/"replica.rs").write_text(src)
     (path/"server.rs").write_text(SERVER)
+    (path/"peer.rs").write_text(peer)
     (path/"tcp.rs").write_text(TCP)
     (path/"native.rs").write_text(native)
     (path/"bridge.rs").write_text(BRIDGE)
@@ -144,6 +146,7 @@ def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=POR
     run(path,"diff","-u",LEAN/MOD/"ReplicaProgram.lean",dest/"ReplicaProgram.lean")
     if name == "original":
         ingress(path,SERVER,True)
+        callback(path,PEER,True)
         bindings(path,BRIDGE,True)
         codec(path, WIRE, True)
         codec(path, FRAME, True, "framing")
@@ -188,6 +191,24 @@ def ingress(path,source,compare=False):
         run(path,"diff","-u",LEAN/MOD/file.name,file)
 
 
+def callback(path,source,compare=False):
+    dest = path/MOD
+    dest.mkdir(parents=True,exist_ok=True)
+    for name,src in [("peer",source),("server",SERVER),("adapters",ADAPTERS),("framing",FRAME),("wire",WIRE)]:
+        (path/(name+".rs")).write_text(src)
+    # Reuse the exact candidate decision from the executable. Lean also
+    # checks it against the distributed backend's extraction of advance.
+    advance = SRC[SRC.index("pub fn advance("):SRC.index("pub fn quorum(")]
+    (path/"callback.rs").write_text((HERE/"ingress.rs").read_text()+"pub mod peer;\n"+advance)
+    run(path,"charon","rustc","--preset=aeneas","--no-dedup-serialized-ast",
+        "--dest-file=callback.llbc","--","--crate-type","lib","--edition","2021","callback.rs")
+    run(path,BIN,"-backend","lean","callback.llbc","-dest",dest)
+    file = dest/"Callback.lean"
+    link_bindings(file,"callback")
+    if compare:
+        run(path,"diff","-u",LEAN/MOD/file.name,file)
+
+
 def link_bindings(file,root="bindings"):
     # Reuse standalone cli/retry/wire declarations already imported by the proofs.
     # Preserve every adapter and core::net declaration verbatim, including impls.
@@ -201,12 +222,19 @@ def link_bindings(file,root="bindings"):
         raise ValueError("incomplete binding extraction")
     blocks = re.split(r"(?m)(?=^/-- )", body.strip())
     imports = "".join("public import Aeneas.Concurrent."+m+"\n" for m in modules)
+    keep = {"bindings": ("bindings::bridge::","bindings::tcp::","core::net::"),
+            "ingress": ("ingress::server::",),
+            "callback": ("callback::peer::","callback::advance]")}[root]
+    if root == "callback":
+        imports = "public import Aeneas.Concurrent.Ingress\n"
+        modules += ("Server",)
+        header += "open ingress\n"
     output = header.replace("public import Aeneas\n", imports)+"namespace "+root+"\n\n"
     for block in filter(None,blocks):
         label = block.splitlines()[0].split("[",1)[1]
         if label.startswith(tuple(root+"::"+m.lower()+"::" for m in modules)+("core::slice::cmp::",)):
             continue
-        if not label.startswith(("bindings::bridge::","bindings::tcp::","core::net::") if root=="bindings" else "ingress::server::"):
+        if not label.startswith(keep):
             raise ValueError("unexpected declaration "+label)
         output += block.rstrip()+"\n\n"
     file.write_text(output+"end "+root+"\n")
@@ -245,6 +273,8 @@ def verify(path, fail=None):
         modules = ["Bindings",fail[0]]
     if fail and fail[0] == "IngressProof":
         modules = ["Ingress","IngressProof"]
+    if fail and fail[0] == "PeerProof":
+        modules = ["Callback","PeerProof"]
     lib = LEAN/".lake/build/lib/lean"
     for pattern in ("Aeneas.*","Aeneas/*","Aeneas/Concurrent/*"):
         for item in lib.glob(pattern):
@@ -254,7 +284,7 @@ def verify(path, fail=None):
     env = dict(os.environ,LEAN_PATH=str(path)+os.pathsep+os.environ["LEAN_PATH"])
     for name in modules:
         file = MOD/(name+".lean")
-        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing","Adapters","Retry","Cli","Bindings","Ingress"):
+        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing","Adapters","Retry","Cli","Bindings","Ingress","Callback"):
             (path/file).write_bytes((LEAN/file).read_bytes())
         run(path,"lean","-DwarningAsError=true","-o",file.with_suffix(".olean"),file,
             env=env,error=fail[1] if fail and fail[0]==name else None)
@@ -282,6 +312,45 @@ def check_ports(base):
     ]:
         assert STORAGE.count(a)+PORT.count(a)==1, name
         extract(base,name,SRC,"reject",storage=STORAGE.replace(a,b),port=PORT.replace(a,b))
+
+
+def check_peer(base):
+    for name,a,b in [
+        ("wrong_head","head[7], head[8]","head[8], head[7]"),
+        ("wrong_width","len[2], len[3]","len[3], len[2]"),
+        ("ignore_length","!framing::payload","framing::payload"),
+        ("skip_tag","log[4] > 2","log[4] > 3"),
+        ("wrong_stride","split_at(29)","split_at(28)"),
+        ("admit_invalid","if admitted(c)","if !admitted(c)"),
+        ("wrong_terms_peer","advance(prepare, b, h, l)","advance(prepare, b, l, h)"),
+        ("no_persist","d.persist(next, accepted, log);",""),
+        ("empty_proposal","d.persist(next, accepted, log)","d.persist(next, accepted, &[])"),
+        ("refresh_denied","if yes {\n        d.contact","if !yes {\n        d.contact"),
+        ("lose_snapshot","yes && prepare","yes && !prepare"),
+        ("false_ping","(h, l, pong)","(h, l, true)"),
+        ("keep_lock","d.unlock();",""),
+        ("ack_bit","if yes { 1 } else { 0 }","if yes { 0 } else { 1 }"),
+        ("no_echo","encode_reply(c.request,","encode_reply(c.log,"),
+        ("false_success","ctx.sent","true"),
+    ]:
+        assert PEER.count(a)==1,name
+        callback(base/name,PEER.replace(a,b))
+        verify(base/name,("PeerProof","error:"))
+
+
+def check_peer_bindings(base):
+    for name,a,b in [
+        ("swapped_persist","unwrap().disk, h, l, log)","unwrap().disk, l, h, log)"),
+        ("persist_alias","unwrap().disk, h, l, log)","unwrap().disk, h, h, log)"),
+        ("persist_empty","unwrap().disk, h, l, log)","unwrap().disk, h, l, &[])"),
+        ("discard_save","crate::storage::save(&mut self.guard.as_mut().unwrap().disk, h, l, log)","()"),
+        ("no_unlock","drop(self.guard.take());",""),
+        ("no_snapshot","self.guard.as_ref().unwrap().disk.log().to_vec()","Vec::new()"),
+        ("no_contact","self.guard.as_mut().unwrap().contact = Instant::now()","()"),
+        ("bypass_shutdown","crate::port::Port::new(self.stream.as_mut().unwrap()).close_write()","true"),
+    ]:
+        assert NODE.count(a)==1,name
+        extract(base,name,SRC,"reject",driver=NODE.replace(a,b))
 
 
 def check_listener(base):
@@ -431,6 +500,8 @@ def check_retry(base):
 
 
 def check(base):
+    check_peer(base)
+    check_peer_bindings(base)
     check_listener(base)
     check_server(base)
     check_native(base)
@@ -482,7 +553,7 @@ def check(base):
         path=extract(base,name,SRC,"driver",NODE.replace(a,b))
         verify(path,("Driver","error:"))
     extract(base,"bypass_save",SRC,"reject",storage=STORAGE.replace("    s.sync();",""))
-    extract(base,"bypass_rpc",SRC,"reject",driver=NODE.replace("handle_rpc(&mut ctx);",""))
+    extract(base,"bypass_rpc",SRC,"reject",peer=PEER.replace("handle_rpc(&mut ctx);",""))
     extract(base,"missing_fsync",SRC,"reject",
             storage=STORAGE.replace("c.file.as_ref().unwrap().sync_all().is_ok()","true"))
     for name,a,b in [
@@ -502,8 +573,8 @@ def check(base):
         ("early_reply","process_vote(c);\n        send_reply(c);","send_reply(c); process_vote(c);"),
         ("wrong_gate","if valid_header(c)","if receive_reply(c)"),
     ]:
-        assert a in STORAGE or a in NODE
-        path=extract(base,name,SRC,"driver",NODE.replace(a,b),STORAGE.replace(a,b))
+        assert a in STORAGE or a in NODE or a in PEER
+        path=extract(base,name,SRC,"driver",NODE.replace(a,b),STORAGE.replace(a,b),peer=PEER.replace(a,b))
         codec(path,WIRE)
         verify(path,("Transport","error:"))
     for name,a,b in [

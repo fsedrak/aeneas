@@ -3,7 +3,7 @@
 use crate::durable::{self, Record};
 use crate::port::{receive, transmit};
 use crate::storage::{read_terms, Store, ENTRY, MAX};
-use crate::{adapters, bridge, cli, framing, server, wire};
+use crate::{adapters, bridge, cli, framing, peer, server, wire};
 use crate::{prefer, quorum, vote};
 use std::{
     collections::BTreeMap,
@@ -115,17 +115,28 @@ fn timeout(stream: &TcpStream, d: Duration) -> io::Result<()> {
     stream.set_write_timeout(Some(d))?;
     stream.set_nodelay(true)
 }
-struct Session {
+struct Session<'a> {
     stream: Option<TcpStream>,
-    state: Shared,
+    state: &'a Mutex<Local>,
+    guard: Option<std::sync::MutexGuard<'a, Local>>,
     tx: mpsc::Sender<Client>,
 }
-impl adapters::Source for Session {
+impl adapters::Source for Session<'_> {
     fn get(&mut self) -> adapters::Input {
         crate::port::Port::new(self.stream.as_mut().unwrap()).get()
     }
 }
-impl server::Connection for Session {
+impl adapters::Sink for Session<'_> {
+    fn put(&mut self, bytes: &[u8]) -> adapters::Count {
+        crate::port::Port::new(self.stream.as_mut().unwrap()).put(bytes)
+    }
+}
+impl adapters::Socket for Session<'_> {
+    fn close_write(&mut self) -> bool {
+        crate::port::Port::new(self.stream.as_mut().unwrap()).close_write()
+    }
+}
+impl peer::Device for Session<'_> {
     fn read_timeout(&mut self, ms: u64) -> bool {
         self.stream
             .as_ref()
@@ -148,68 +159,33 @@ impl server::Connection for Session {
             .send((op, id, v, self.stream.take().unwrap()))
             .is_ok()
     }
-    fn peer(&mut self, bytes: &[u8], head: &[u8], len: &[u8], log: &[u8]) -> bool {
-        let Ok(header) = head.try_into() else {
-            return false;
-        };
-        let Ok(length) = len.try_into() else {
-            return false;
-        };
-        let (op, b) = wire::unrequest(header);
-        let n = wire::unlength(length).0;
-        if !valid_body(log, n) {
-            return false;
-        }
-        let mut ctx = Inbound {
-            stream: self.stream.take().unwrap(),
-            state: self.state.clone(),
-            op,
-            b,
-            log,
-            request: bytes,
-            response: None,
-            result: Err(invalid()),
-        };
-        handle_rpc(&mut ctx);
-        ctx.result.is_ok()
+    fn lock_terms(&mut self) -> (u64, u64) {
+        let guard = self.state.lock().unwrap();
+        let terms = read_terms(&guard.disk);
+        self.guard = Some(guard);
+        terms
+    }
+    fn persist(&mut self, h: u64, l: u64, log: &[u8]) {
+        crate::storage::save(&mut self.guard.as_mut().unwrap().disk, h, l, log)
+    }
+    fn contact(&mut self) {
+        self.guard.as_mut().unwrap().contact = Instant::now()
+    }
+    fn snapshot(&mut self) -> Vec<u8> {
+        self.guard.as_ref().unwrap().disk.log().to_vec()
+    }
+    fn unlock(&mut self) {
+        drop(self.guard.take());
     }
 }
 fn serve(s: TcpStream, state: Shared, cluster: &[u8], tx: mpsc::Sender<Client>) {
-    let mut connection = Session {
+    let mut connection = peer::Session(Session {
         stream: Some(s),
-        state,
+        state: &state,
+        guard: None,
         tx,
-    };
+    });
     server::serve(&mut connection, cluster);
-}
-
-struct Inbound<'a> {
-    stream: TcpStream,
-    state: Shared,
-    op: u8,
-    b: u64,
-    log: &'a [u8],
-    request: &'a [u8],
-    response: Option<Response>,
-    result: io::Result<()>,
-}
-fn admitted(c: &mut Inbound) -> bool {
-    wire::route(c.op, c.b, true, c.log.is_empty())
-}
-fn process_vote(c: &mut Inbound) {
-    c.response = Some(respond(&c.state, c.op, c.b, c.log));
-}
-fn send_reply(c: &mut Inbound) {
-    let r = c.response.take().unwrap();
-    let head = wire::response(u8::from(r.yes), r.high, r.accepted, r.log.len() as u32);
-    let bytes = framing::encode_reply(c.request, &head, &r.log);
-    c.result = transmit(&mut c.stream, &bytes);
-}
-fn handle_rpc(c: &mut Inbound) {
-    if admitted(c) {
-        process_vote(c);
-        send_reply(c);
-    }
 }
 
 struct Outbound {

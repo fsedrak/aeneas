@@ -357,15 +357,47 @@ connects the two extractions.
   states, chosen ballots and recovery. The post-vote continuation can
   report a failed reply even after installation.
 
-The theorem assumes a finite I/O trace and the `Handles` contract linking
-the peer callback on this proposal to `Transport.transaction`. It does
-not assume every vote succeeds. The installation result requires a positive
-ballot and permission from the voter model. The compiler checks native
-call targets for accept, spawn, the worker closure, socket options, reads,
-client forwarding and peer processing. OS behavior, successful thread
-creation, scheduling, queue delivery, locking and actual elapsed time are
-outside the proof. Each timeout applies to one I/O operation. A peer can
-keep a handler busy by sending data slowly. There is no listener timeout
+### Native peer callback
+
+The live server calls the `Connection` implementation in [peer.rs](peer.rs).
+[Callback](../../backends/lean/Aeneas/Concurrent/Callback.lean) contains its
+Aeneas translation. The extraction harness combines the same server, wire,
+framing and I/O sources with the executable's `advance` function.
+[PeerProof](../../backends/lean/Aeneas/Concurrent/PeerProof.lean) checks
+that decision against the distributed extraction and proves the callback
+contract used by the generic server theorem.
+
+* `decoded`, `malformed`, `invalid_tag` and `tags_ok` check decoding, declared
+  length, size and the tag loop over serialized entries. `ignored` and
+  `blocked` show that failed decoding or admission leaves state unchanged.
+* `accept`, `prepare`, `refused` and `ping` give the decision, resulting
+  image, contact count and lock state for each voter branch. Only a
+  successful prepare includes the stored log. The guard is released before
+  socket writes. `exchange` connects these results to the request echo,
+  response header, returned log and extracted transmit loop.
+* `handles` derives `Ingress.Handles` for a legal accept from the callback
+  and the existing `Transport.save` model. `native_end_to_end` instantiates
+  the listener proof with this result. It takes no transaction contract as
+  input. For a dispatched socket carrying a serialized proposal at a
+  permitted positive ballot, it connects the installed log and reply to
+  the existing equivalence for reachability, chosen ballots and recovery.
+  Acceptance by one voter alone does not establish a quorum.
+* `writes` and `reply_io` preserve the installed image across a finite
+  sequence of writes and shutdown. A failed reply may expose a prefix.
+  Successful transmission outputs the exact echoed request and acknowledgment.
+
+The Lean device models one critical section at a time. It uses the voter
+image at lock acquisition, an initially free guard, the existing successful
+durable-save semantics and a counter for contact refreshes. The native
+adapter in [node.rs](node.rs) binds these operations to a mutex, the store,
+the clock and a socket. The compiler checks primitive call targets and
+tracks the terms and log passed to storage through copies and reborrows.
+OS synchronization, scheduling, physical durability, time, allocation and
+the behavior of the Rust standard library remain external. Crash cuts are
+covered separately by the storage model. No interleaving or wall-clock
+progress theorem follows from a single callback. The listener assumes
+finite I/O traces and successful thread creation. Per-operation timeouts
+allow a slow sender to keep a handler busy. There is no listener timeout
 or worker admission limit.
 
 ### Byte codecs and RPCs
@@ -508,7 +540,14 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs 39 Rust tests and 16 local process scenarios.
+toolchains. `--runtime-only` runs 43 Rust tests and 17 local process scenarios.
+Peer tests use the real store with scripted writes and shutdown. They
+check malformed packets and tags, prepare, accept, stale and duplicate
+ballots, heartbeats, every split of a heartbeat reply, and restart after
+lost acknowledgments. A loopback race submits different logs at the same
+ballot and checks the winning log after restart. The peer suite changes
+16 callback behaviors and eight native bindings or storage operands.
+It also checks that skipping the RPC or replying before voting fails.
 Server tests enumerate all 256 eight-attempt accept/error sequences and all
 256 client opcodes. They split frames, interrupt reads, fail each option,
 exercise failed handoffs and check the exact frame limit and one byte over.

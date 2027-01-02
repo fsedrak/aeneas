@@ -69,6 +69,47 @@ let check_calls ?(internal = false) c f expected =
       ("unexpected primitive calls in " ^ path f ^ ": "
       ^ String.concat "," (List.rev !calls))
 
+(* The native persist adapter must forward the locked store, terms and
+   payload unchanged. Track copies and reborrows without fixing temporary IDs.
+   The caller separately checks the guard access and save call targets. *)
+let check_persist (f : fun_decl) =
+  let env = Hashtbl.create 16 in
+  List.iteri
+    (fun i x -> Hashtbl.add env (LocalId.of_int (i + 1)) x)
+    [ Store; High; Last; Log ];
+  let saved = ref false in
+  let visit (s : statement) =
+    let bad () = reject s.span "altered peer persistence operands" in
+    let rec read (p : place) =
+      match p.kind with
+      | PlaceLocal id -> (
+          match Hashtbl.find_opt env id with
+          | Some v -> v
+          | None -> bad ())
+      | PlaceProjection (q, Deref) -> read q
+      | PlaceProjection (q, Field (None, _)) when read q = Store -> Store
+      | _ -> bad ()
+    in
+    let arg = function
+      | Move p | Copy (p, _) -> read p
+      | _ -> bad ()
+    in
+    let put p v = Hashtbl.replace env (local s.span p) v in
+    match s.kind with
+    | Assign (p, Use (x, _)) -> put p (arg x)
+    | Assign (p, RvRef (q, _, _)) -> put p (read q)
+    | Call ({ args; safety = Inherit; _ }, dst, _) when not !saved -> (
+        match List.map arg args with
+        | [ Store ] -> put dst Store
+        | [ Store; High; Last; Log ] ->
+            saved := true;
+            put dst Unit
+        | _ -> bad ())
+    | _ -> bad ()
+  in
+  List.iter visit (statements f);
+  if not !saved then reject f.item_meta.span "missing peer persistence"
+
 (* Lower the normal control flow of the driver's single-context routines.
    Preserve both switch arms, early returns and the innermost back edge.
    The effect implementations remain at the I/O boundary. *)
@@ -94,6 +135,10 @@ let controls (c : crate) =
       BatchPool.find c
         ((if List.mem n ("flush" :: disk) then "storage::"
           else if List.mem n [ "receive_tcp"; "dispatch" ] then "server::"
+          else if
+            List.mem n
+              [ "handle_rpc"; "process_vote"; "send_reply"; "admitted" ]
+          then "peer::"
           else if
             List.mem n
               [
@@ -195,17 +240,18 @@ let controls (c : crate) =
       ("node::decode", [ "wire::unpacket"; "wire::valid_worker" ]);
       ("server::drain", [ "adapters::next"; "server::route"; "framing::feed" ]);
       ("node::serve", [ "server::serve" ]);
-      ( "node::peer",
+      ("peer::peer", [ "peer::decode"; "peer::handle_rpc" ]);
+      ( "peer::decode",
         [
           "wire::unrequest";
           "wire::unlength";
-          "node::valid_body";
-          "node::invalid";
-          "node::handle_rpc";
+          "framing::payload";
+          "wire::size_ok";
+          "peer::tags";
         ] );
       ("port::receive", [ "port::new"; "port::read_frame"; "port::failure" ]);
       ("node::valid_body", [ "framing::payload"; "storage::valid_log" ]);
-      ("node::admitted", [ "wire::route" ]);
+      ("peer::admitted", [ "wire::route" ]);
       ( "node::rpc",
         [
           "node::timeout";
@@ -242,8 +288,58 @@ let controls (c : crate) =
                && List.length f.signature.inputs = arity)
         |> BatchPool.one name
       in
-      check_calls c f seq)
+      check_calls c f seq;
+      if name = "persist" then check_persist f)
     [
+      ( "lock_terms",
+        1,
+        [
+          "std::sync::poison::mutex::lock";
+          "core::result::unwrap";
+          "std::sync::poison::mutex::deref";
+          local_path "storage::read_terms";
+        ] );
+      ( "persist",
+        4,
+        [
+          "core::option::as_mut";
+          "core::option::unwrap";
+          "std::sync::poison::mutex::deref_mut";
+          local_path "storage::save";
+        ] );
+      ( "contact",
+        1,
+        [
+          "std::time::now";
+          "core::option::as_mut";
+          "core::option::unwrap";
+          "std::sync::poison::mutex::deref_mut";
+        ] );
+      ( "snapshot",
+        1,
+        option
+        @ [
+            "std::sync::poison::mutex::deref";
+            local_path "storage::log";
+            "alloc::slice::to_vec";
+          ] );
+      ("unlock", 1, [ "core::option::take"; "core::mem::drop" ]);
+      ( "put",
+        2,
+        [
+          "core::option::as_mut";
+          "core::option::unwrap";
+          local_path "port::new";
+          local_path "port::put";
+        ] );
+      ( "close_write",
+        1,
+        [
+          "core::option::as_mut";
+          "core::option::unwrap";
+          local_path "port::new";
+          local_path "port::close_write";
+        ] );
       ( "accept",
         1,
         [ "std::net::tcp::accept"; "core::result::ok"; "core::option::map" ] );
@@ -336,7 +432,7 @@ let controls (c : crate) =
           "alloc::vec::deref";
           local_path "node::valid_body";
         ] );
-      ("process_vote", [ local_path "node::respond" ]);
+      ("process_vote", [ local_path "peer::respond" ]);
       ("read_payload", [ local_path "wire::unresponse"; "core::mem::take" ]);
       ( "receive_reply",
         [
@@ -358,15 +454,13 @@ let controls (c : crate) =
       ( "send_reply",
         [
           "core::option::take";
-          "core::option::unwrap";
-          "core::convert::num::from";
           "alloc::vec::len";
           local_path "wire::response";
           "core::array::as_slice";
           "alloc::vec::deref";
           local_path "framing::encode_reply";
           "alloc::vec::deref";
-          local_path "port::transmit";
+          local_path "adapters::transmit";
         ] );
     ];
   (* A primitive's success must be the actual final call result. A negated or

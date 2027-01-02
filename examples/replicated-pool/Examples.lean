@@ -1,3 +1,4 @@
+import Aeneas.Concurrent.PeerProof
 import Aeneas.Concurrent.IngressProof
 import Aeneas.Concurrent.TcpProof
 open Aeneas.Std Aeneas.Concurrent.Replica
@@ -624,3 +625,23 @@ example : Client.CLI.Concrete.TCP.waits 1000 = 19980 := by
 #print axioms Ingress.failed
 #print axioms Ingress.enqueue
 #print axioms Ingress.server_end_to_end
+
+#print axioms Peer.decision
+#print axioms Peer.parts9
+#print axioms Peer.decoded
+#print axioms Peer.malformed
+#print axioms Peer.invalid_tag
+#print axioms Peer.record_tag
+#print axioms Peer.tags_ok
+#print axioms Peer.accept
+#print axioms Peer.prepare
+#print axioms Peer.ping
+#print axioms Peer.refused
+#print axioms Peer.ignored
+#print axioms Peer.blocked
+#print axioms Peer.exchange
+#print axioms Peer.callback_eq
+#print axioms Peer.handles
+#print axioms Peer.native_end_to_end
+#print axioms Peer.writes
+#print axioms Peer.reply_io
