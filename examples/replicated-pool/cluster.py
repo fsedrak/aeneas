@@ -445,11 +445,50 @@ def retry_bad_peer(c):
             stop(p)
 
 
-for case in ("retry_outage","retry_local","retry_chosen","retry_bad_peer","crossed_reply","malformed_reply","peer_rpc","concurrent","invalid","failover","local","chosen","worker"):
+def server_connections(c):
+    import struct
+    from contextlib import ExitStack
+    for i in range(3):
+        c.start(i)
+    leader = c.leader()
+    host, port = c.addr[leader].split(":")
+    endpoint = (host,int(port))
+    packet = struct.pack(">BII",11,901,37)
+    # Even a complete submit must wait for EOF. Other sockets progress
+    # while a handler is waiting on its read timeout.
+    with ExitStack() as stack:
+        stalled = []
+        for length in (0,1,8,9):
+            conn = stack.enter_context(socket.create_connection(endpoint,timeout=3))
+            conn.sendall(packet[:length])
+            stalled.append(conn)
+        start = time.monotonic()
+        assert c.call(leader,"status").startswith("leader ")
+        for conn in stalled:
+            assert conn.recv(128) == b""
+        assert time.monotonic()-start >= .15
+    assert c.call(leader,"get",901) == "ABSENT"
+    for data in (packet[:-1],packet+b"x",packet+packet,bytes([13])+packet[1:]):
+        with socket.create_connection(endpoint,timeout=3) as conn:
+            conn.sendall(data)
+            conn.shutdown(socket.SHUT_WR)
+            assert conn.recv(128) == b""
+    assert c.call(leader,"get",901) == "ABSENT"
+    with socket.create_connection(endpoint,timeout=3) as conn:
+        for b in packet:
+            conn.sendall(bytes([b]))
+        conn.shutdown(socket.SHUT_WR)
+        with conn.makefile("rb") as f:
+            assert f.read() == b"OK 901 37 0 false\n"
+    assert c.call(leader,"get",901) == "OK 901 37 0 false"
+
+
+for case in ("server_connections","retry_outage","retry_local","retry_chosen","retry_bad_peer","crossed_reply","malformed_reply","peer_rpc","concurrent","invalid","failover","local","chosen","worker"):
     with tempfile.TemporaryDirectory() as root:
         c=Cluster(root,case=="worker")
         try:
-            if case=="retry_outage": retry_outage(c)
+            if case=="server_connections": server_connections(c)
+            elif case=="retry_outage": retry_outage(c)
             elif case=="retry_bad_peer": retry_bad_peer(c)
             elif case in ("retry_local","retry_chosen"): retry_crash(c,case[6:])
             elif case=="crossed_reply": malformed_reply(c, True)

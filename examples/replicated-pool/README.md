@@ -327,6 +327,47 @@ OS argument collection, allocation, scheduling, stderr, the final stdout
 write and process exit remain outside the proof. The administrative
 commands `init`, `serve` and `worker` have separate argument handling.
 
+### Server TCP listener and request handling
+
+The distributed backend extracts the unbounded `listen_loop` in
+[node.rs](node.rs) as a control path with a back edge. The ordinary Lean
+backend translates [server.rs](server.rs) through [ingress.rs](ingress.rs)
+into [Ingress](../../backends/lean/Aeneas/Concurrent/Ingress.lean).
+[IngressProof](../../backends/lean/Aeneas/Concurrent/IngressProof.lean)
+connects the two extractions.
+
+* `Driver.tcp` checks each branch of the loop. `Ingress.listener` proves
+  that for any finite sequence of accept outcomes, the list of sockets
+  handed to spawn is exactly the successful accepts in order. The pending
+  slot ends empty. Failed accepts retry immediately.
+* `serve_eq` covers both 200 ms socket timeouts, TCP_NODELAY and the
+  read loop. Setup stops at the first error. Interrupted reads retry.
+  Read failure or overflow rejects the request without invoking a handler.
+  The cap is 13 bytes plus the membership length plus 65,536 records of
+  29 bytes each, assuming that total fits in usize.
+* `client_route` and `enqueue` recover the exact opcode, key and value
+  from a nine-byte request after EOF. Only opcodes 10 through 12 reach
+  the client queue. Other widths require the peer header, matching
+  membership and length field. `reject_peer` rules out a callback if
+  that decomposition is impossible. The peer callback checks the body,
+  including log tags, before invoking the voter.
+* `server_end_to_end` selects a dispatched connection carrying a legal
+  accept proposal, identifies its decoded ballot and serialized log,
+  and connects the transaction to the existing equivalence for reachable
+  states, chosen ballots and recovery. The post-vote continuation can
+  report a failed reply even after installation.
+
+The theorem assumes a finite I/O trace and the `Handles` contract linking
+the peer callback on this proposal to `Transport.transaction`. It does
+not assume every vote succeeds. The installation result requires a positive
+ballot and permission from the voter model. The compiler checks native
+call targets for accept, spawn, the worker closure, socket options, reads,
+client forwarding and peer processing. OS behavior, successful thread
+creation, scheduling, queue delivery, locking and actual elapsed time are
+outside the proof. Each timeout applies to one I/O operation. A peer can
+keep a handler busy by sending data slowly. There is no listener timeout
+or worker admission limit.
+
 ### Byte codecs and RPCs
 
 [wire.rs](wire.rs) is compiled into the executable. The test harness also
@@ -467,7 +508,14 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs 34 Rust tests and 15 local process scenarios.
+toolchains. `--runtime-only` runs 39 Rust tests and 16 local process scenarios.
+Server tests enumerate all 256 eight-attempt accept/error sequences and all
+256 client opcodes. They split frames, interrupt reads, fail each option,
+exercise failed handoffs and check the exact frame limit and one byte over.
+A loopback scenario holds four incomplete exchanges open, checks that an
+unclosed submit never commits, then submits a fragmented request successfully.
+The listener and handler checks reject 13 server proof mutations, five
+native call changes and three loop control mutations.
 Scripted TCP tests cover each setup failure, all short request splits,
 failed shutdown, interrupted transfers, 255–257 byte replies and retries
 after a valid line followed by a read failure. Loopback tests check the

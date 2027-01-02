@@ -1057,3 +1057,199 @@ mod tcp_tests {
         }
     }
 }
+
+mod server_tests {
+    use super::*;
+    use adapters::Input;
+    use std::collections::VecDeque;
+
+    struct Listener {
+        accepts: VecDeque<Option<u32>>,
+        spawned: Vec<u32>,
+    }
+    impl server::Acceptor<u32> for Listener {
+        fn accept(&mut self) -> Option<u32> {
+            self.accepts.pop_front().unwrap()
+        }
+        fn spawn(&mut self, s: u32) {
+            self.spawned.push(s)
+        }
+    }
+    #[test]
+    fn accept_sequences() {
+        for mask in 0..256 {
+            let events: VecDeque<_> = (0..8)
+                .map(|i| (mask & (1 << i) != 0).then_some(i))
+                .collect();
+            let mut l = server::Listener {
+                io: Listener {
+                    accepts: events.clone(),
+                    spawned: vec![],
+                },
+                pending: None,
+            };
+            for event in &events {
+                let ready = server::receive_tcp(&mut l);
+                assert_eq!(ready, event.is_some());
+                assert_eq!(l.pending, *event);
+                if ready {
+                    server::dispatch(&mut l);
+                }
+                assert!(l.pending.is_none());
+            }
+            assert_eq!(
+                l.io.spawned,
+                events.into_iter().flatten().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[derive(Default)]
+    struct Socket {
+        setup: u8,
+        fail: u8,
+        inputs: VecDeque<Input>,
+        client: Option<(u8, u32, u32)>,
+        peer: Option<Vec<u8>>,
+    }
+    impl adapters::Source for Socket {
+        fn get(&mut self) -> Input {
+            assert_eq!(self.setup, 3);
+            self.inputs.pop_front().expect("read after terminal event")
+        }
+    }
+    impl server::Connection for Socket {
+        fn read_timeout(&mut self, ms: u64) -> bool {
+            assert_eq!((self.setup, ms), (0, 200));
+            self.setup = 1;
+            self.fail != 1
+        }
+        fn write_timeout(&mut self, ms: u64) -> bool {
+            assert_eq!((self.setup, ms), (1, 200));
+            self.setup = 2;
+            self.fail != 2
+        }
+        fn nodelay(&mut self, b: bool) -> bool {
+            assert!(b && self.setup == 2);
+            self.setup = 3;
+            self.fail != 3
+        }
+        fn client(&mut self, op: u8, k: u32, v: u32) -> bool {
+            assert!(self.inputs.is_empty() && self.client.is_none() && self.peer.is_none());
+            self.client = Some((op, k, v));
+            self.fail != 4
+        }
+        fn peer(&mut self, all: &[u8], h: &[u8], n: &[u8], body: &[u8]) -> bool {
+            assert!(self.inputs.is_empty() && self.client.is_none() && self.peer.is_none());
+            assert_eq!(h.len(), 9);
+            assert_eq!(n.len(), 4);
+            assert_eq!(all, [h, b"group", n, body].concat());
+            self.peer = Some(all.to_vec());
+            self.fail != 4
+        }
+    }
+    fn serve(input: Vec<Input>, fail: u8, ok: bool) -> Socket {
+        let mut s = Socket {
+            inputs: input.into(),
+            fail,
+            ..Socket::default()
+        };
+        assert_eq!(server::serve(&mut s, b"group"), ok);
+        assert!(s.inputs.is_empty());
+        assert_eq!(s.setup, if (1..=3).contains(&fail) { fail } else { 3 });
+        s
+    }
+    fn rejected(input: Vec<Input>, fail: u8) {
+        let s = serve(input, fail, false);
+        assert!(s.client.is_none() && s.peer.is_none());
+    }
+    #[test]
+    fn setup_and_read_failures() {
+        for i in 1..=3 {
+            rejected(vec![], i)
+        }
+        let pkt = wire::client(11, 7, 42);
+        for n in 0..=9 {
+            let mut chunks = vec![Input::Interrupted];
+            if n != 0 {
+                chunks.push(Input::Chunk(pkt[..n].to_vec()))
+            }
+            chunks.push(Input::Failed);
+            rejected(chunks, 0);
+            if n < 9 {
+                rejected(vec![Input::Chunk(pkt[..n].to_vec()), Input::Eof], 0);
+            }
+        }
+    }
+    #[test]
+    fn all_client_opcodes() {
+        for op in 0..=255 {
+            let p = wire::client(op, u32::MAX, 0x01020304);
+            for i in 1..9 {
+                let inputs = vec![
+                    Input::Chunk(p[..i].to_vec()),
+                    Input::Interrupted,
+                    Input::Chunk(p[i..].to_vec()),
+                    Input::Eof,
+                ];
+                if (10..=12).contains(&op) {
+                    for fail in [0, 4] {
+                        let s = serve(vec![Input::Chunk(p.to_vec()), Input::Eof], fail, fail == 0);
+                        assert_eq!(s.client, Some((op, u32::MAX, 0x01020304)));
+                    }
+                    assert_eq!(
+                        serve(inputs, 0, true).client,
+                        Some((op, u32::MAX, 0x01020304))
+                    );
+                } else {
+                    rejected(inputs, 0)
+                }
+            }
+        }
+    }
+    #[test]
+    fn peer_routing() {
+        let p =
+            framing::encode_request(&wire::request(2, 99), b"group", &wire::length(29), &[7; 29]);
+        for i in 1..p.len() {
+            for fail in [0, 4] {
+                let s = serve(
+                    vec![
+                        Input::Chunk(p[..i].to_vec()),
+                        Input::Chunk(p[i..].to_vec()),
+                        Input::Eof,
+                    ],
+                    fail,
+                    fail == 0,
+                );
+                assert_eq!(s.peer.as_ref(), Some(&p));
+            }
+        }
+        for i in 9..14 {
+            let mut bad = p.clone();
+            bad[i] ^= 1;
+            rejected(vec![Input::Chunk(bad), Input::Eof], 0);
+        }
+        for n in 10..18 {
+            rejected(vec![Input::Chunk(p[..n].to_vec()), Input::Eof], 0)
+        }
+    }
+    #[test]
+    fn exact_limit_and_excess() {
+        let p = framing::encode_request(
+            &wire::request(2, 99),
+            b"group",
+            &wire::length(1900544),
+            &vec![0; 1900544],
+        );
+        rejected(vec![Input::Chunk(p.clone()), Input::Chunk(vec![0])], 0);
+        let len = p.len();
+        assert_eq!(
+            serve(vec![Input::Chunk(p), Input::Eof], 0, true)
+                .peer
+                .unwrap()
+                .len(),
+            len
+        );
+    }
+}

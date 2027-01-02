@@ -12,7 +12,7 @@ from pool_fixture import BIN, LEAN, MOD, run
 from llbc_fixture import renumber
 
 SRC = (HERE/"replica.rs").read_text()
-MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof", "Bindings", "SinkProof", "BridgeProof", "SocketProof", "TcpProof"]
+MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof", "Bindings", "SinkProof", "BridgeProof", "SocketProof", "TcpProof", "Ingress", "IngressProof"]
 
 
 def change(old, new):
@@ -22,6 +22,7 @@ def change(old, new):
 
 
 NATIVE = (HERE/"native.rs").read_text()
+SERVER = (HERE/"server.rs").read_text()
 TCP = (HERE/"tcp.rs").read_text()
 BRIDGE = (HERE/"bridge.rs").read_text()
 CLI = (HERE/"cli.rs").read_text()
@@ -103,6 +104,7 @@ def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=POR
     dest = path/MOD
     dest.mkdir(parents=True)
     (path/"replica.rs").write_text(src)
+    (path/"server.rs").write_text(SERVER)
     (path/"tcp.rs").write_text(TCP)
     (path/"native.rs").write_text(native)
     (path/"bridge.rs").write_text(BRIDGE)
@@ -141,6 +143,7 @@ def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=POR
         return path
     run(path,"diff","-u",LEAN/MOD/"ReplicaProgram.lean",dest/"ReplicaProgram.lean")
     if name == "original":
+        ingress(path,SERVER,True)
         bindings(path,BRIDGE,True)
         codec(path, WIRE, True)
         codec(path, FRAME, True, "framing")
@@ -170,25 +173,43 @@ def codec(path,src,compare=False,crate="wire"):
         run(path,"diff","-u",LEAN/MOD/file,dest/file)
 
 
-def link_bindings(file):
+def ingress(path,source,compare=False):
+    dest = path/MOD
+    dest.mkdir(parents=True,exist_ok=True)
+    for name,src in [("server",source),("adapters",ADAPTERS),("framing",FRAME),("wire",WIRE)]:
+        (path/(name+".rs")).write_text(src)
+    (path/"ingress.rs").write_bytes((HERE/"ingress.rs").read_bytes())
+    run(path,"charon","rustc","--preset=aeneas","--no-dedup-serialized-ast",
+        "--dest-file=ingress.llbc","--","--crate-type","lib","--edition","2021","ingress.rs")
+    run(path,BIN,"-backend","lean","ingress.llbc","-dest",dest)
+    file = dest/"Ingress.lean"
+    link_bindings(file,"ingress")
+    if compare:
+        run(path,"diff","-u",LEAN/MOD/file.name,file)
+
+
+def link_bindings(file,root="bindings"):
     # Reuse standalone cli/retry/wire declarations already imported by the proofs.
     # Preserve every adapter and core::net declaration verbatim, including impls.
     raw = file.read_text()
-    header, body = raw.split("namespace bindings\n", 1)
-    body, trailer = body.rsplit("end bindings", 1)
+    modules = ("Wire","Adapters","Framing")
+    if root == "bindings":
+        modules = ("Cli","Retry") + modules
+    header, body = raw.split("namespace "+root+"\n", 1)
+    body, trailer = body.rsplit("end "+root, 1)
     if trailer.strip() or re.search(r"\b(sorry|axiom)\b", body):
         raise ValueError("incomplete binding extraction")
     blocks = re.split(r"(?m)(?=^/-- )", body.strip())
-    imports = "".join("public import Aeneas.Concurrent."+m+"\n" for m in ("Cli","Retry","Wire","Adapters","Framing"))
-    output = header.replace("public import Aeneas\n", imports)+"namespace bindings\n\n"
+    imports = "".join("public import Aeneas.Concurrent."+m+"\n" for m in modules)
+    output = header.replace("public import Aeneas\n", imports)+"namespace "+root+"\n\n"
     for block in filter(None,blocks):
         label = block.splitlines()[0].split("[",1)[1]
-        if label.startswith(("bindings::cli::","bindings::retry::","bindings::wire::","bindings::adapters::","bindings::framing::","core::slice::cmp::")):
+        if label.startswith(tuple(root+"::"+m.lower()+"::" for m in modules)+("core::slice::cmp::",)):
             continue
-        if not label.startswith(("bindings::bridge::","bindings::tcp::","core::net::")):
+        if not label.startswith(("bindings::bridge::","bindings::tcp::","core::net::") if root=="bindings" else "ingress::server::"):
             raise ValueError("unexpected declaration "+label)
         output += block.rstrip()+"\n\n"
-    file.write_text(output+"end bindings\n")
+    file.write_text(output+"end "+root+"\n")
 
 
 def bindings(path,source,compare=False,tcp=TCP):
@@ -222,6 +243,8 @@ def verify(path, fail=None):
         modules = ["Cli",fail[0]]
     if fail and fail[0] in ("SinkProof","BridgeProof","TcpProof"):
         modules = ["Bindings",fail[0]]
+    if fail and fail[0] == "IngressProof":
+        modules = ["Ingress","IngressProof"]
     lib = LEAN/".lake/build/lib/lean"
     for pattern in ("Aeneas.*","Aeneas/*","Aeneas/Concurrent/*"):
         for item in lib.glob(pattern):
@@ -231,7 +254,7 @@ def verify(path, fail=None):
     env = dict(os.environ,LEAN_PATH=str(path)+os.pathsep+os.environ["LEAN_PATH"])
     for name in modules:
         file = MOD/(name+".lean")
-        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing","Adapters","Retry","Cli","Bindings"):
+        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing","Adapters","Retry","Cli","Bindings","Ingress"):
             (path/file).write_bytes((LEAN/file).read_bytes())
         run(path,"lean","-DwarningAsError=true","-o",file.with_suffix(".olean"),file,
             env=env,error=fail[1] if fail and fail[0]==name else None)
@@ -259,6 +282,41 @@ def check_ports(base):
     ]:
         assert STORAGE.count(a)+PORT.count(a)==1, name
         extract(base,name,SRC,"reject",storage=STORAGE.replace(a,b),port=PORT.replace(a,b))
+
+
+def check_listener(base):
+    for name,a,b in [
+        ("server_units","set_write_timeout(Some(Duration::from_millis(ms)))",
+         "set_write_timeout(Some(Duration::from_secs(ms)))"),
+        ("server_setter","set_read_timeout(Some(Duration::from_millis(ms)))",
+         "set_write_timeout(Some(Duration::from_millis(ms)))"),
+        ("no_handler","serve(s, local, &cfg, sender)","drop((s, local, cfg, sender))"),
+        ("no_accept","self.listener.accept().ok().map(|pair| pair.0)","None"),
+        ("no_forward","server::serve(&mut connection, cluster);","drop((connection, cluster));"),
+    ]:
+        assert NODE.count(a) == 1, a
+        extract(base,name,SRC,"reject",driver=NODE.replace(a,b))
+
+
+def check_server(base):
+    for name,a,b in [
+        ("accept_error","pending.is_some()","pending.is_none()"),
+        ("lost_socket","l.io.spawn(socket)","l.pending = Some(socket)"),
+        ("server_read","read_timeout(200)","read_timeout(201)"),
+        ("server_write","write_timeout(200)","write_timeout(0)"),
+        ("server_nagle","nodelay(true)","nodelay(false)"),
+        ("server_setup","!s.read_timeout","s.read_timeout"),
+        ("server_limit","1900557","1900558"),
+        ("server_partial","_ => return false","_ => return route(s, &bytes, identity)"),
+        ("server_overflow","!framing::feed","framing::feed"),
+        ("server_opcode","op > 12","op > 13"),
+        ("server_key","s.client(op, id, v)","s.client(op, v, id)"),
+        ("server_identity","framing::request(bytes, identity)","framing::request(bytes, bytes)"),
+        ("server_body","s.peer(bytes, head, len, log)","s.peer(bytes, head, log, len)"),
+    ]:
+        assert SERVER.count(a)==1,name
+        ingress(base/name,SERVER.replace(a,b))
+        verify(base/name,("IngressProof","error:"))
 
 
 def check_tcp(base):
@@ -373,6 +431,8 @@ def check_retry(base):
 
 
 def check(base):
+    check_listener(base)
+    check_server(base)
     check_native(base)
     check_tcp(base)
     check_bridge(base)
@@ -407,7 +467,9 @@ def check(base):
     for name,a,b in [
         ("no_ping","ping(h);",""),
         ("lost_reply","commit_result(t);",""),
-        ("tcp_drop","dispatch(l);",""),
+        ("tcp_drop","server::dispatch(l);",""),
+        ("tcp_duplicate","server::dispatch(l);","server::dispatch(l); server::dispatch(l);"),
+        ("tcp_invert","if server::receive_tcp(l)","if !server::receive_tcp(l)"),
         ("udp_replay","reply_udp(w);","reply_udp(w); reply_udp(w);"),
         ("no_election","elect(d);",""),
         ("no_clients","clients(d);",""),

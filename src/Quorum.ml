@@ -93,6 +93,7 @@ let controls (c : crate) =
     else
       BatchPool.find c
         ((if List.mem n ("flush" :: disk) then "storage::"
+          else if List.mem n [ "receive_tcp"; "dispatch" ] then "server::"
           else if
             List.mem n
               [
@@ -192,20 +193,15 @@ let controls (c : crate) =
       ("node::event", [ "wire::unjob"; "wire::untimes" ]);
       ("node::packet", [ "wire::packet" ]);
       ("node::decode", [ "wire::unpacket"; "wire::valid_worker" ]);
-      ( "node::serve",
+      ("server::drain", [ "adapters::next"; "server::route"; "framing::feed" ]);
+      ("node::serve", [ "server::serve" ]);
+      ( "node::peer",
         [
-          "node::timeout";
-          "port::receive";
-          "framing::client";
-          "wire::unclient";
-          "node::invalid";
-          "framing::request";
           "wire::unrequest";
           "wire::unlength";
           "node::valid_body";
           "node::invalid";
           "node::handle_rpc";
-          "node::invalid";
         ] );
       ("port::receive", [ "port::new"; "port::read_frame"; "port::failure" ]);
       ("node::valid_body", [ "framing::payload"; "storage::valid_log" ]);
@@ -230,6 +226,56 @@ let controls (c : crate) =
     ];
   let ok = "core::result::is_ok"
   and join = [ "std::path::deref"; "std::path::join" ] in
+  (* The listener and server traits are extracted separately. Check their
+     native implementations too, distinguishing Node::client by arity. *)
+  let option = [ "core::option::as_ref"; "core::option::unwrap" ] in
+  let timeout setter =
+    option @ [ "core::time::from_millis"; "std::net::tcp::" ^ setter; ok ]
+  in
+  List.iter
+    (fun (name, arity, seq) ->
+      let f =
+        BatchPool.functions c
+        |> List.filter (fun (f : fun_decl) ->
+               f.item_meta.is_local
+               && path f = local_path ("node::" ^ name)
+               && List.length f.signature.inputs = arity)
+        |> BatchPool.one name
+      in
+      check_calls c f seq)
+    [
+      ( "accept",
+        1,
+        [ "std::net::tcp::accept"; "core::result::ok"; "core::option::map" ] );
+      ( "spawn",
+        2,
+        [
+          "alloc::rcs::arc::clone";
+          "std::sync::mpsc::clone";
+          "alloc::vec::clone";
+          "std::thread::functions::spawn";
+        ] );
+      ("spawn::call_once", 2, [ "alloc::vec::deref"; local_path "node::serve" ]);
+      ("read_timeout", 2, timeout "set_read_timeout");
+      ("write_timeout", 2, timeout "set_write_timeout");
+      ("nodelay", 2, option @ [ "std::net::tcp::set_nodelay"; ok ]);
+      ( "get",
+        1,
+        [
+          "core::option::as_mut";
+          "core::option::unwrap";
+          local_path "port::new";
+          local_path "port::get";
+        ] );
+      ( "client",
+        4,
+        [
+          "core::option::take";
+          "core::option::unwrap";
+          "std::sync::mpsc::send";
+          ok;
+        ] );
+    ];
   List.iter
     (fun (n, seq) -> check_calls c (lookup n) seq)
     [

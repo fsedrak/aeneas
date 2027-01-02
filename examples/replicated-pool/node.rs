@@ -3,7 +3,7 @@
 use crate::durable::{self, Record};
 use crate::port::{receive, transmit};
 use crate::storage::{read_terms, Store, ENTRY, MAX};
-use crate::{adapters, bridge, cli, framing, wire};
+use crate::{adapters, bridge, cli, framing, server, wire};
 use crate::{prefer, quorum, vote};
 use std::{
     collections::BTreeMap,
@@ -20,7 +20,7 @@ const ACCEPT: u8 = 2;
 const PING: u8 = 3;
 const STATUS: u8 = 10;
 const SUBMIT: u8 = 11;
-const GET: u8 = 12;
+
 const RPC: Duration = Duration::from_millis(200);
 type Peers = [SocketAddr; 3];
 type Client = (u8, u32, u32, TcpStream);
@@ -115,40 +115,72 @@ fn timeout(stream: &TcpStream, d: Duration) -> io::Result<()> {
     stream.set_write_timeout(Some(d))?;
     stream.set_nodelay(true)
 }
-fn serve(
-    mut s: TcpStream,
+struct Session {
+    stream: Option<TcpStream>,
     state: Shared,
-    cluster: &[u8],
     tx: mpsc::Sender<Client>,
-) -> io::Result<()> {
-    timeout(&s, RPC)?;
-    let bytes = receive(&mut s, 13 + cluster.len() + MAX)?;
-    if framing::client(&bytes) {
-        let (op, id, v) = wire::unclient(bytes.as_slice().try_into().map_err(|_| invalid())?);
-        if !matches!(op, STATUS | SUBMIT | GET) {
-            return Err(invalid());
+}
+impl adapters::Source for Session {
+    fn get(&mut self) -> adapters::Input {
+        crate::port::Port::new(self.stream.as_mut().unwrap()).get()
+    }
+}
+impl server::Connection for Session {
+    fn read_timeout(&mut self, ms: u64) -> bool {
+        self.stream
+            .as_ref()
+            .unwrap()
+            .set_read_timeout(Some(Duration::from_millis(ms)))
+            .is_ok()
+    }
+    fn write_timeout(&mut self, ms: u64) -> bool {
+        self.stream
+            .as_ref()
+            .unwrap()
+            .set_write_timeout(Some(Duration::from_millis(ms)))
+            .is_ok()
+    }
+    fn nodelay(&mut self, enabled: bool) -> bool {
+        self.stream.as_ref().unwrap().set_nodelay(enabled).is_ok()
+    }
+    fn client(&mut self, op: u8, id: u32, v: u32) -> bool {
+        self.tx
+            .send((op, id, v, self.stream.take().unwrap()))
+            .is_ok()
+    }
+    fn peer(&mut self, bytes: &[u8], head: &[u8], len: &[u8], log: &[u8]) -> bool {
+        let Ok(header) = head.try_into() else {
+            return false;
+        };
+        let Ok(length) = len.try_into() else {
+            return false;
+        };
+        let (op, b) = wire::unrequest(header);
+        let n = wire::unlength(length).0;
+        if !valid_body(log, n) {
+            return false;
         }
-        let _ = tx.send((op, id, v, s));
-        return Ok(());
+        let mut ctx = Inbound {
+            stream: self.stream.take().unwrap(),
+            state: self.state.clone(),
+            op,
+            b,
+            log,
+            request: bytes,
+            response: None,
+            result: Err(invalid()),
+        };
+        handle_rpc(&mut ctx);
+        ctx.result.is_ok()
     }
-    let (head, len, log) = framing::request(&bytes, cluster).ok_or_else(invalid)?;
-    let (op, b) = wire::unrequest(head.try_into().map_err(|_| invalid())?);
-    let n = wire::unlength(len.try_into().map_err(|_| invalid())?).0;
-    if !valid_body(log, n) {
-        return Err(invalid());
-    }
-    let mut ctx = Inbound {
-        stream: s,
+}
+fn serve(s: TcpStream, state: Shared, cluster: &[u8], tx: mpsc::Sender<Client>) {
+    let mut connection = Session {
+        stream: Some(s),
         state,
-        op,
-        b,
-        log,
-        request: &bytes,
-        response: None,
-        result: Err(invalid()),
+        tx,
     };
-    handle_rpc(&mut ctx);
-    ctx.result
+    server::serve(&mut connection, cluster);
 }
 
 struct Inbound<'a> {
@@ -482,11 +514,13 @@ pub fn start() -> io::Result<()> {
             let cluster = format!("v2|{peers:?}|").into_bytes();
             let membership = peer_identity(&cluster, me);
             thread::spawn(move || {
-                listen_loop(&mut Listener {
-                    listener,
-                    shared,
-                    tx,
-                    membership,
+                listen_loop(&mut server::Listener {
+                    io: Listener {
+                        listener,
+                        shared,
+                        tx,
+                        membership,
+                    },
                     pending: None,
                 })
             });
@@ -524,25 +558,22 @@ struct Listener {
     shared: Shared,
     tx: mpsc::Sender<Client>,
     membership: Vec<u8>,
-    pending: Option<TcpStream>,
 }
-fn receive_tcp(l: &mut Listener) -> bool {
-    l.pending = l.listener.accept().ok().map(|v| v.0);
-    l.pending.is_some()
+impl server::Acceptor<TcpStream> for Listener {
+    fn accept(&mut self) -> Option<TcpStream> {
+        self.listener.accept().ok().map(|pair| pair.0)
+    }
+    fn spawn(&mut self, s: TcpStream) {
+        let local = self.shared.clone();
+        let sender = self.tx.clone();
+        let cfg = self.membership.clone();
+        thread::spawn(move || serve(s, local, &cfg, sender));
+    }
 }
-fn dispatch(l: &mut Listener) {
-    let s = l.pending.take().unwrap();
-    let local = l.shared.clone();
-    let sender = l.tx.clone();
-    let cfg = l.membership.clone();
-    thread::spawn(move || {
-        let _ = serve(s, local, &cfg, sender);
-    });
-}
-fn listen_loop(l: &mut Listener) -> ! {
+fn listen_loop(l: &mut server::Listener<Listener, TcpStream>) {
     loop {
-        if receive_tcp(l) {
-            dispatch(l);
+        if server::receive_tcp(l) {
+            server::dispatch(l);
         }
     }
 }
