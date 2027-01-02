@@ -242,13 +242,13 @@ def peer_rpc(c):
     c.start(0)
     wait(lambda: c.call(0,"status"))
     host,port=c.addr[0].split(":")
-    group=("v1|["+", ".join(c.addr[:3])+"]|").encode()
+    group=("v2|["+", ".join(c.addr[:3])+"]|").encode()+bytes([0])
 
     def send(op,ballot,body=b"",size=None):
         packet=(struct.pack(">BQ",op,ballot)+group+
                 struct.pack(">I",len(body) if size is None else size)+body)
         with socket.create_connection((host,int(port)),timeout=2) as s:
-            # Exercise read_exact across a split header and payload.
+            # A write boundary may land inside the ballot.
             s.sendall(packet[:5])
             s.sendall(packet[5:])
             s.shutdown(socket.SHUT_WR)
@@ -261,16 +261,22 @@ def peer_rpc(c):
                 if not data:
                     break
                 reply+=data
-            return reply
+            if reply:
+                assert reply.startswith(packet)
+            return reply[len(packet):]
 
     def response(ok,h,l,log=b""):
         return struct.pack(">BQQI",ok,h,l,len(log))+log
 
     log=struct.pack(">IBIIQQ",7,0,42,0,0,0)
+    # A complete prefix without EOF must time out before it can raise the promise.
+    with socket.create_connection((host,int(port)),timeout=2) as conn:
+        conn.sendall(struct.pack(">BQ",1,9000)+group+bytes(4))
+        assert conn.recv(1)==b""
     assert send(1,300)==response(1,300,0)
     for op,b,body,size in [(1,0,b"",0),(4,400,b"",0),(1,400,log,29),
                           (2,300,b"",2**32-1),(2,300,b"X",1),
-                          (2,300,log[:-1],29),(2,300,b"X"*29,29)]:
+                          (2,300,log+b"x",29),(2,300,log+log,29),(2,300,log[:-1],29),(2,300,b"X"*29,29)]:
         assert send(op,b,body,size)==b""
     assert send(2,300,log)==response(1,300,300)
     assert send(2,300,b"")==response(0,300,300)
@@ -282,9 +288,12 @@ def peer_rpc(c):
     c.start(0)
     wait(lambda: c.call(0,"status"))
     assert send(1,900)==response(1,900,300,log)
+    large=log*600
+    assert send(2,900,large)==response(1,900,900)
+    assert send(1,1200)==response(1,1200,900,large)
 
 
-def malformed_reply(c):
+def malformed_reply(c, mismatch=False):
     """A peer supplying an illegal accept payload cannot complete a round."""
     import struct
     host, port = c.addr[1].split(":")
@@ -294,7 +303,7 @@ def malformed_reply(c):
         server.listen()
         server.settimeout(5)
         c.start(0)
-        group = ("v1|[" + ", ".join(c.addr[:3]) + "]|").encode()
+        group = ("v2|[" + ", ".join(c.addr[:3]) + "]|").encode()+bytes([1])
         for phase in (1, 2):
             conn, _ = server.accept()
             with conn:
@@ -303,21 +312,30 @@ def malformed_reply(c):
                     op, ballot = struct.unpack(">BQ", stream.read(9))
                     assert op == phase and stream.read(len(group)) == group
                     assert stream.read(4) == bytes(4)
+                    assert stream.read() == b""
+                    echo = struct.pack(">BQ", op, ballot) + group + bytes(4)
                     if phase == 1:
-                        conn.sendall(struct.pack(">BQQI", 1, ballot, 0, 0))
+                        reply = echo + struct.pack(">BQQI", 1, ballot, 0, 0)
+                    elif mismatch:
+                        # A valid-looking accept acknowledgment for a different voter.
+                        wrong = echo[:-5] + bytes([2]) + echo[-4:]
+                        reply = wrong + struct.pack(">BQQI", 1, ballot, ballot, 0)
                     else:
-                        conn.sendall(struct.pack(">BQQI", 1, ballot, ballot, 29) + bytes(29))
+                        reply = echo + struct.pack(">BQQI", 1, ballot, ballot, 29) + bytes(29)
+                    conn.sendall(reply[:3])
+                    conn.sendall(reply[3:])
         assert c.call(0, "status").startswith("follower ")
         assert c.call(0, "get", 1) == "NO_QUORUM"
     c.start(2)
     leader = c.leader([0,2])
     assert c.call(leader, "submit", 1, 17) == "OK 1 17 0 false"
 
-for case in ("malformed_reply","peer_rpc","concurrent","invalid","failover","local","chosen","worker"):
+for case in ("crossed_reply","malformed_reply","peer_rpc","concurrent","invalid","failover","local","chosen","worker"):
     with tempfile.TemporaryDirectory() as root:
         c=Cluster(root,case=="worker")
         try:
-            if case=="malformed_reply": malformed_reply(c)
+            if case=="crossed_reply": malformed_reply(c, True)
+            elif case=="malformed_reply": malformed_reply(c)
             elif case=="peer_rpc": peer_rpc(c)
             elif case=="concurrent": concurrent(c)
             elif case=="invalid": invalid(c)

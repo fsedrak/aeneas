@@ -2,7 +2,7 @@
 //! network and client endpoint must be trusted and isolated.
 use crate::durable::{self, Record};
 use crate::storage::{read_terms, Store, ENTRY, MAX};
-use crate::wire;
+use crate::{framing, wire};
 use crate::{prefer, quorum, vote};
 use std::{
     collections::BTreeMap,
@@ -102,16 +102,84 @@ fn respond(state: &Shared, op: u8, b: u64, log: &[u8]) -> Response {
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
-fn read_log(stream: &mut TcpStream, n: u32) -> io::Result<Vec<u8>> {
-    if !wire::size_ok(n) {
-        return Err(invalid());
+// Exactly one frame per direction. A partial read, timeout or oversized
+// prefix never releases its accumulator to the parser.
+struct Reader<'a> {
+    stream: &'a mut TcpStream,
+    limit: usize,
+    bytes: Vec<u8>,
+    buf: [u8; 8192],
+    len: usize,
+    eof: bool,
+    error: Option<io::Error>,
+    frame: Option<Vec<u8>>,
+}
+fn read_chunk(c: &mut Reader) -> bool {
+    match c.stream.read(&mut c.buf) {
+        Ok(0) => {
+            c.eof = true;
+            false
+        }
+        Ok(n) => {
+            c.len = n;
+            true
+        }
+        Err(e) => {
+            c.error = Some(e);
+            false
+        }
     }
-    let mut bytes = vec![0; n as usize];
-    stream.read_exact(&mut bytes)?;
-    if !crate::storage::valid_log(&bytes) {
-        return Err(invalid());
+}
+fn add_chunk(c: &mut Reader) -> bool {
+    framing::feed(&mut c.bytes, &c.buf[..c.len], c.limit)
+}
+fn drain_stream(c: &mut Reader) {
+    while read_chunk(c) {
+        if !add_chunk(c) {
+            break;
+        }
     }
-    Ok(bytes)
+}
+fn at_eof(c: &mut Reader) -> bool {
+    c.eof
+}
+fn release_frame(c: &mut Reader) {
+    c.frame = Some(std::mem::take(&mut c.bytes));
+}
+fn read_frame(c: &mut Reader) {
+    drain_stream(c);
+    if at_eof(c) {
+        release_frame(c);
+    }
+}
+fn receive(s: &mut TcpStream, limit: usize) -> io::Result<Vec<u8>> {
+    let mut r = Reader {
+        stream: s,
+        limit,
+        bytes: Vec::new(),
+        buf: [0; 8192],
+        len: 0,
+        eof: false,
+        error: None,
+        frame: None,
+    };
+    read_frame(&mut r);
+    match r.frame {
+        Some(data) => Ok(data),
+        None => Err(r.error.unwrap_or_else(invalid)),
+    }
+}
+fn transmit(s: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    s.write_all(bytes)?;
+    s.shutdown(std::net::Shutdown::Write)
+}
+fn valid_body(body: &[u8], n: u32) -> bool {
+    framing::payload(body, n) && crate::storage::valid_log(body)
+}
+fn peer_identity(cluster: &[u8], i: usize) -> Vec<u8> {
+    let mut id = cluster.to_vec();
+    id.push(i as u8);
+    id
 }
 fn timeout(stream: &TcpStream, d: Duration) -> io::Result<()> {
     stream.set_read_timeout(Some(d))?;
@@ -125,29 +193,28 @@ fn serve(
     tx: mpsc::Sender<Client>,
 ) -> io::Result<()> {
     timeout(&s, RPC)?;
-    let mut h = [0; 9];
-    s.read_exact(&mut h)?;
-    let (op, id, v) = wire::unclient(h);
-    if matches!(op, STATUS | SUBMIT | GET) {
+    let bytes = receive(&mut s, 13 + cluster.len() + MAX)?;
+    if framing::client(&bytes) {
+        let (op, id, v) = wire::unclient(bytes.as_slice().try_into().map_err(|_| invalid())?);
+        if !matches!(op, STATUS | SUBMIT | GET) {
+            return Err(invalid());
+        }
         let _ = tx.send((op, id, v, s));
         return Ok(());
     }
-    let (_, b) = wire::unrequest(h);
-    let mut membership = vec![0; cluster.len()];
-    s.read_exact(&mut membership)?;
-    if membership != cluster {
+    let (head, len, log) = framing::request(&bytes, cluster).ok_or_else(invalid)?;
+    let (op, b) = wire::unrequest(head.try_into().map_err(|_| invalid())?);
+    let n = wire::unlength(len.try_into().map_err(|_| invalid())?).0;
+    if !valid_body(log, n) {
         return Err(invalid());
     }
-    let mut len = [0; 4];
-    s.read_exact(&mut len)?;
-    let log = read_log(&mut s, wire::unlength(len).0)?;
     let mut ctx = Inbound {
         stream: s,
         state,
         op,
         b,
         log,
-        member: membership == cluster,
+        request: &bytes,
         response: None,
         result: Err(invalid()),
     };
@@ -155,29 +222,27 @@ fn serve(
     ctx.result
 }
 
-struct Inbound {
+struct Inbound<'a> {
     stream: TcpStream,
     state: Shared,
     op: u8,
     b: u64,
-    log: Vec<u8>,
-    member: bool,
+    log: &'a [u8],
+    request: &'a [u8],
     response: Option<Response>,
     result: io::Result<()>,
 }
 fn admitted(c: &mut Inbound) -> bool {
-    wire::route(c.op, c.b, c.member, c.log.is_empty())
+    wire::route(c.op, c.b, true, c.log.is_empty())
 }
 fn process_vote(c: &mut Inbound) {
-    c.response = Some(respond(&c.state, c.op, c.b, &c.log));
+    c.response = Some(respond(&c.state, c.op, c.b, c.log));
 }
 fn send_reply(c: &mut Inbound) {
     let r = c.response.take().unwrap();
     let head = wire::response(u8::from(r.yes), r.high, r.accepted, r.log.len() as u32);
-    c.result = c
-        .stream
-        .write_all(&head)
-        .and_then(|_| c.stream.write_all(&r.log));
+    let bytes = framing::encode_reply(c.request, &head, &r.log);
+    c.result = transmit(&mut c.stream, &bytes);
 }
 fn handle_rpc(c: &mut Inbound) {
     if admitted(c) {
@@ -186,36 +251,40 @@ fn handle_rpc(c: &mut Inbound) {
     }
 }
 
-struct Outbound<'a> {
+struct Outbound {
     stream: TcpStream,
     op: u8,
     b: u64,
-    cluster: &'a [u8],
-    log: &'a [u8],
+    sent: Vec<u8>,
     head: [u8; 21],
+    body: Vec<u8>,
     result: io::Result<Response>,
 }
 fn send_request(c: &mut Outbound) -> bool {
-    let mut bytes = wire::request(c.op, c.b).to_vec();
-    bytes.extend(c.cluster);
-    bytes.extend(wire::length(c.log.len() as u32));
-    bytes.extend(c.log);
-    c.stream.write_all(&bytes).is_ok()
+    transmit(&mut c.stream, &c.sent).is_ok()
 }
 fn receive_reply(c: &mut Outbound) -> bool {
-    c.stream.read_exact(&mut c.head).is_ok()
+    let Ok(bytes) = receive(&mut c.stream, c.sent.len() + 21 + MAX) else {
+        return false;
+    };
+    let Some((head, body)) = framing::reply(&bytes, &c.sent) else {
+        return false;
+    };
+    c.head.copy_from_slice(head);
+    c.body = body.to_vec();
+    true
 }
 fn valid_header(c: &mut Outbound) -> bool {
     let (ack, h, l, n) = wire::unresponse(c.head);
-    wire::valid_reply(c.op, c.b, ack, h, l, n == 0)
+    wire::valid_reply(c.op, c.b, ack, h, l, n == 0) && valid_body(&c.body, n)
 }
 fn read_payload(c: &mut Outbound) {
-    let (ack, high, accepted, n) = wire::unresponse(c.head);
-    c.result = read_log(&mut c.stream, n).map(|log| Response {
+    let (ack, high, accepted, _) = wire::unresponse(c.head);
+    c.result = Ok(Response {
         yes: ack == 1,
         high,
         accepted,
-        log,
+        log: std::mem::take(&mut c.body),
     });
 }
 fn exchange(c: &mut Outbound) {
@@ -230,12 +299,18 @@ fn exchange(c: &mut Outbound) {
 fn rpc(peer: SocketAddr, cluster: &[u8], op: u8, b: u64, log: &[u8]) -> io::Result<Response> {
     let stream = TcpStream::connect_timeout(&peer, RPC)?;
     timeout(&stream, RPC)?;
+    let sent = framing::encode_request(
+        &wire::request(op, b),
+        cluster,
+        &wire::length(log.len() as u32),
+        log,
+    );
     let mut ctx = Outbound {
         stream,
         op,
         b,
-        cluster,
-        log,
+        sent,
+        body: Vec::new(),
         head: [0; 21],
         result: Err(invalid()),
     };
@@ -269,7 +344,7 @@ struct Node {
 
 impl Node {
     fn remote(&mut self, i: usize, op: u8, b: u64, log: &[u8]) -> Option<Response> {
-        let r = rpc(self.peers[i], &self.cluster, op, b, log).ok()?;
+        let r = rpc(self.peers[i], &peer_identity(&self.cluster, i), op, b, log).ok()?;
         self.observed = self.observed.max(r.high);
         Some(r)
     }
@@ -428,10 +503,9 @@ pub fn start() -> io::Result<()> {
             timeout(&s, Duration::from_secs(5))?;
             let arg = |i: usize| a.get(i).map(|x| x.parse::<u32>().unwrap()).unwrap_or(0);
             let b = wire::client(op, arg(3), arg(4));
-            s.write_all(&b)?;
-            let mut out = String::new();
-            s.read_to_string(&mut out)?;
-            if !out.ends_with('\n') {
+            transmit(&mut s, &b)?;
+            let out = String::from_utf8(receive(&mut s, 256)?).map_err(|_| invalid())?;
+            if !out.ends_with('\n') || out.lines().count() != 1 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             print!("{out}");
@@ -476,7 +550,9 @@ pub fn start() -> io::Result<()> {
             let (tx, rx) = mpsc::channel();
             let listener = TcpListener::bind(peers[me])?;
             let shared = state.clone();
-            let membership = cluster.clone();
+            // Disk identity remains v1. Only the TCP protocol changes.
+            let cluster = format!("v2|{peers:?}|").into_bytes();
+            let membership = peer_identity(&cluster, me);
             thread::spawn(move || {
                 listen_loop(&mut Listener {
                     listener,

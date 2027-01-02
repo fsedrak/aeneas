@@ -144,19 +144,37 @@ and recovery predicates.
 | Record | Bytes | Fields in order |
 |---|---:|---|
 | Client request | 9 | opcode, ID, value |
-| Peer request | 9 + membership + 4 + payload | opcode, ballot, ordered membership, length, log |
-| Peer response | 21 + payload | acknowledgment, promise, accepted ballot, length, log |
+| Peer request | 9 + identity + 4 + payload | opcode, ballot, membership and destination, length, log |
+| Peer response | request size + 21 + payload | exact request echo, acknowledgment, promise, accepted ballot, length, log |
 | Job | 29 | ID, opcode, value, token, sampled time, deadline |
 | UDP | 16 | direction magic, ID, value, generation |
 | Snapshot | 2 × (20 + identity + log) | QP01, promise, accepted ballot, identity, log, then a complemented copy |
 
-The peer receiver checks membership, exact reads, lengths and job tags
-before touching the voter. Prepare and heartbeat requests cannot carry a
-log. A positive accept or heartbeat response must be empty and report the
-requested ballot in both terms. A prepare reply must report a lower accepted
-ballot. The protocol and on-disk formats remain compatible with the preceding
-milestone. Human-readable client responses and local diagnostics are outside
-the binary codec proof.
+**Upgrade all peers and clients together.** The v2 TCP protocol uses one
+exchange per connection. Each sender writes the complete message and shuts
+down its write half. The receiver reads up to 8 KiB at a time until EOF.
+A read error, timeout or overflow discards the accumulated bytes. Timeouts
+apply per read. There is no overall completion deadline. The CLI uses this
+handshake too. The snapshot format and disk identity are unchanged.
+
+The peer identity consists of `v2|`, the ordered address list in Rust debug
+format, `|` and the destination voter index as one byte. The receiver checks
+identity, declared length, alignment and job tags before voting. Prepare and
+heartbeat requests carry no log. The reply echoes the entire request before
+the response header. This costs one extra copy of the proposed log on the
+wire for accept, and binds the reply to every request byte without hashing.
+A positive accept or heartbeat has an empty response body and reports the
+requested ballot in both terms. A positive prepare reports a lower accepted
+ballot. Each log is bounded by 1,900,544 bytes.
+
+[framing.rs](framing.rs) supplies the executable's buffer, slice and matching
+operations. Aeneas translates it to [Framing](../../backends/lean/Aeneas/Concurrent/Framing.lean).
+The distributed backend extracts the read loop and EOF gate into ReplicaProgram.
+[StreamProof](../../backends/lean/Aeneas/Concurrent/StreamProof.lean) proves
+bounded reassembly for arbitrary chunk boundaries, exact encoding, and
+necessary and sufficient byte layouts for successful parsing. Payload length
+is checked separately after decoding its header. Human-readable CLI replies
+and diagnostics are outside the binary proof.
 
 [Transport](../../backends/lean/Aeneas/Concurrent/Transport.lean) checks
 the inbound and outbound control paths and models all prefixes of the
@@ -172,18 +190,27 @@ Only the new image survives after the barrier.
 that prepare retains the accepted log, accept installs the proposal, and
 the validated positive reply agrees with the voter specification.
 `tcp_verified` lifts that equivalence through reachable protocol states,
-chosen ballots, encoded job replay and the existing pool model. The log
-byte arguments and size are parameters of the RPC proof. The scheduling
-model still associates each ballot with its unique proposed log. UDP
+chosen ballots, encoded job replay and the existing pool model. UDP
 round trips compose with the existing extracted identity worker proof.
+
+[ReplicaStream](../../backends/lean/Aeneas/Concurrent/ReplicaStream.lean)
+composes both directions over independent ordered partitions.
+`framed_prepare` shows that a successful prepare returns the existing log.
+`framed_verified` relates an eligible accept carrying the serialization of a
+chosen log to the model's reachability, choice and replay result. It checks
+the parsed bytes installed by the transaction, the associated acknowledgment
+and the recovered disk. This theorem assumes a legal, bounded proposal and
+room for both frames. It does not establish network delivery or liveness.
 
 ### Assumptions
 
-These are conditional software proofs. The trusted adapters supply exact
-framing and byte slicing, the expected membership and identity, matching
-request and reply streams, accurate lengths, and the association between a
-proposal and its payload. The call checks constrain the adapters but do
-not verify every argument of every filesystem or socket call. The model
+The channel model assumes ordered delivery on the intended dedicated
+connection. The adapters must supply the actual read bytes, EOF, socket,
+membership, log serialization and voter state. Identical requests on
+different connections have identical echoes. An echo provides no protection
+against a malicious peer. The scheduler associates each ballot with its
+unique proposal. The LLBC call checks constrain the adapters but do not
+verify every argument of every filesystem or socket call. The model
 assumes exclusive writers, durable sync, atomic same-directory rename and
 fail-stop errors. It does not model faulty hardware or malicious peers.
 The complemented copy detects accidental mismatches and provides no
@@ -202,9 +229,10 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs Rust tests and eight local process scenarios.
-They include fragmented frames, malformed replies, stale ballots, restart
-and failover. The Rust tests also exit at four storage cut points. These
+toolchains. `--runtime-only` runs Rust tests and nine local process scenarios.
+They cover mismatched echoes, a withheld EOF, a multi-read log, malformed
+replies, stale ballots, restart and failover. Rust tests vary both split points
+of small frames and exercise truncation, trailing bytes and byte corruption. The Rust tests also exit at four storage cut points. These
 simulate process loss while the OS is running. Power loss is modeled in Lean.
 The concurrency test checks six overlapping calls per batch against all
 legal serial orders, with three batches before failover and three after.

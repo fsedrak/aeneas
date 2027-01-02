@@ -1,4 +1,4 @@
-import Aeneas.Concurrent.RoundTrip
+import Aeneas.Concurrent.ReplicaStream
 open Aeneas.Std Aeneas.Concurrent.Replica
 
 def first : State Entry := promise (promise {} .a 3#u64) .b 3#u64
@@ -291,3 +291,22 @@ end TransportChecks
 #print axioms Transport.step_tcp
 #print axioms Transport.reach_tcp
 #print axioms Transport.tcp_verified
+#print axioms Stream.loop_path
+#print axioms Stream.release
+#print axioms Stream.assembled
+#print axioms Stream.client_width
+#print axioms Stream.size
+#print axioms Stream.overflow
+#print axioms Stream.encode_request
+#print axioms Stream.encode_reply
+#print axioms Stream.request_sound
+#print axioms Stream.reply_sound
+#print axioms Stream.request_complete
+#print axioms Stream.reply_complete
+#print axioms Stream.blocked
+#print axioms Stream.no_splice
+#print axioms Stream.records_width
+#print axioms Stream.request_ok
+#print axioms Stream.response_ok
+#print axioms Stream.framed_prepare
+#print axioms Stream.framed_verified

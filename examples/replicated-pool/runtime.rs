@@ -168,3 +168,68 @@ fn corrupt_but_mirrored() {
         assert!(catch_unwind(open).is_err());
     }
 }
+
+#[test]
+fn every_stream_split() {
+    let group = b"test-voter-1";
+    let payload = wire::job(5, 0, 77, 0);
+    let mut log = payload.to_vec();
+    log.extend(wire::times(0, 0));
+    let head = wire::request(2, 91);
+    let size = wire::length(29);
+    let sent = framing::encode_request(&head, group, &size, &log);
+    let answer = wire::response(1, 91, 91, 0);
+    let reply = framing::encode_reply(&sent, &answer, &[]);
+    for frame in [&sent, &reply] {
+        for i in 0..=frame.len() {
+            for j in i..=frame.len() {
+                let mut got = Vec::new();
+                for chunk in [&frame[..i], &frame[i..j], &frame[j..]] {
+                    assert!(framing::feed(&mut got, chunk, frame.len()));
+                }
+                assert_eq!(&got, frame);
+                assert!(!framing::feed(&mut got, &[1], frame.len()));
+                assert_eq!(&got, frame);
+            }
+        }
+    }
+    let (h, n, p) = framing::request(&sent, group).unwrap();
+    assert_eq!((h, n, p), (&head[..], &size[..], &log[..]));
+    assert!(framing::request(&sent, b"test-voter-2").is_none());
+    assert_eq!(framing::reply(&reply, &sent), Some((&answer[..], &[][..])));
+    for i in 0..sent.len() {
+        let mut altered = sent.clone();
+        altered[i] ^= 1;
+        assert!(framing::reply(&reply, &altered).is_none());
+    }
+}
+
+#[test]
+fn truncated_or_concatenated() {
+    let log = vec![0; 29 * 600];
+    let n = log.len() as u32;
+    let sent = framing::encode_request(&wire::request(2, 99), b"group", &wire::length(n), &log);
+    let parse = |x: &[u8]| {
+        framing::request(x, b"group").is_some_and(|(_, len, p)| {
+            framing::payload(p, wire::unlength(len.try_into().unwrap()).0)
+        })
+    };
+    assert!(parse(&sent));
+    for i in 0..sent.len() {
+        assert!(!parse(&sent[..i]));
+    }
+    assert!(!parse(&[sent.as_slice(), &sent].concat()));
+    let prep = framing::encode_request(&wire::request(1, 100), b"group", &wire::length(0), &[]);
+    let reply = framing::encode_reply(&prep, &wire::response(1, 100, 99, n), &log);
+    let valid = |x: &[u8]| {
+        framing::reply(x, &prep)
+            .is_some_and(|(h, p)| framing::payload(p, wire::unresponse(h.try_into().unwrap()).3))
+    };
+    assert!(valid(&reply));
+    for i in 0..reply.len() {
+        assert!(!valid(&reply[..i]));
+    }
+    assert!(!valid(&[reply.as_slice(), &reply].concat()));
+    assert!(!framing::client(&[0; 10]));
+    assert!(framing::client(&[0; 9]));
+}

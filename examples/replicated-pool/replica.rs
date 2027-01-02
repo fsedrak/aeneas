@@ -42,4 +42,5 @@ pub fn main() -> std::io::Result<()> {
     node::start()
 }
 
+pub mod framing;
 pub mod wire;

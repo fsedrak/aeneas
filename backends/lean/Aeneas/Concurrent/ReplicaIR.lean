@@ -80,6 +80,7 @@ theorem rules_eq : extracted [.read,.decide,.sync,.reply] = model := by
     simp [replica_core.prefer, gt_iff_lt]
 
 inductive Effect where
+  | read_chunk | add_chunk | drain_stream | at_eof | release_frame
   | create_pending | write_pending | sync_pending | replace_vote | sync_parent
   | admitted | process_vote | send_reply | send_request | receive_reply | valid_header | read_payload
   | more_peers | ping | receive_result | current_result | commit_result

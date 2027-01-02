@@ -5,6 +5,8 @@ public import Aeneas.Concurrent.ReplicaIR
 namespace extracted_replica
 def program : List Aeneas.Concurrent.Replica.Op := [.read, .decide, .sync, .reply]
 open Aeneas.Concurrent.Replica
+def drain_stream : Code := (.repeatBody (.test .read_chunk (.test .add_chunk .again .stop) .leave) .stop)
+def read_frame : Code := (.act .drain_stream (.test .at_eof (.act .release_frame .stop) .stop))
 def handle_rpc : Code := (.test .admitted (.act .process_vote (.act .send_reply .stop)) .stop)
 def exchange : Code := (.test .send_request (.test .receive_reply (.test .valid_header (.act .read_payload .stop) .stop) .stop) .stop)
 def flush : Code := (.act .create_pending (.act .write_pending (.act .sync_pending (.act .replace_vote (.act .sync_parent .stop)))))

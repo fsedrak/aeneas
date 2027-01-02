@@ -72,6 +72,11 @@ let controls (c : crate) =
   let effects =
     disk
     @ [
+        "read_chunk";
+        "add_chunk";
+        "drain_stream";
+        "at_eof";
+        "release_frame";
         "admitted";
         "process_vote";
         "send_reply";
@@ -150,16 +155,30 @@ let controls (c : crate) =
       ( "node::serve",
         [
           "node::timeout";
+          "node::receive";
+          "framing::client";
           "wire::unclient";
-          "wire::unrequest";
           "node::invalid";
+          "framing::request";
+          "wire::unrequest";
           "wire::unlength";
-          "node::read_log";
+          "node::valid_body";
           "node::invalid";
           "node::handle_rpc";
+          "node::invalid";
         ] );
+      ("node::receive", [ "node::read_frame" ]);
+      ("node::valid_body", [ "framing::payload"; "storage::valid_log" ]);
       ("node::admitted", [ "wire::route" ]);
-      ("node::rpc", [ "node::timeout"; "node::invalid"; "node::exchange" ]);
+      ( "node::rpc",
+        [
+          "node::timeout";
+          "wire::request";
+          "wire::length";
+          "framing::encode_request";
+          "node::invalid";
+          "node::exchange";
+        ] );
       ( "node::respond",
         [
           "storage::read_terms";
@@ -193,33 +212,40 @@ let controls (c : crate) =
         ] );
       ("replace_vote", join @ join @ [ "std::fs::rename"; unwrap ]);
       ("sync_parent", [ "std::fs::sync_all"; unwrap ]);
+      ("read_chunk", [ "core::array::as_mut_slice"; "std::net::tcp::read" ]);
+      ("add_chunk", [ "core::array::index"; local_path "framing::feed" ]);
+      ("release_frame", [ "core::mem::take" ]);
+      ( "transmit",
+        [
+          "core::io::write::Write::write_all";
+          "core::result::branch";
+          "core::result::from_residual";
+          "std::net::tcp::shutdown";
+        ] );
       ( "valid_header",
-        [ local_path "wire::unresponse"; local_path "wire::valid_reply" ] );
-      ("process_vote", [ "alloc::vec::deref"; local_path "node::respond" ]);
-      ( "read_payload",
         [
           local_path "wire::unresponse";
-          local_path "node::read_log";
-          "core::result::map";
+          local_path "wire::valid_reply";
+          "alloc::vec::deref";
+          local_path "node::valid_body";
         ] );
+      ("process_vote", [ local_path "node::respond" ]);
+      ("read_payload", [ local_path "wire::unresponse"; "core::mem::take" ]);
       ( "receive_reply",
         [
+          "alloc::vec::len";
+          local_path "node::receive";
+          "alloc::vec::deref";
+          "alloc::vec::deref";
+          local_path "framing::reply";
           "core::array::as_mut_slice";
-          "alloc::io::read::Read::read_exact";
-          "core::result::is_ok";
+          "core::slice::copy_from_slice";
+          "alloc::slice::to_vec";
         ] );
       ( "send_request",
         [
-          local_path "wire::request";
-          "core::array::as_slice";
-          "alloc::slice::to_vec";
-          "alloc::vec::extend";
-          "core::slice::len";
-          local_path "wire::length";
-          "alloc::vec::extend";
-          "alloc::vec::extend";
           "alloc::vec::deref";
-          "core::io::write::Write::write_all";
+          local_path "node::transmit";
           "core::result::is_ok";
         ] );
       ( "send_reply",
@@ -230,8 +256,10 @@ let controls (c : crate) =
           "alloc::vec::len";
           local_path "wire::response";
           "core::array::as_slice";
-          "core::io::write::Write::write_all";
-          "core::result::and_then";
+          "alloc::vec::deref";
+          local_path "framing::encode_reply";
+          "alloc::vec::deref";
+          local_path "node::transmit";
         ] );
     ];
   let ids = List.map (fun n -> ((lookup n).def_id, n)) effects in
@@ -323,6 +351,8 @@ let controls (c : crate) =
   in
   List.map lower
     [
+      "drain_stream";
+      "read_frame";
       "handle_rpc";
       "exchange";
       "flush";
