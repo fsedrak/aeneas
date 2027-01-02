@@ -39,7 +39,7 @@ fn restart_fences_and_preserves_snapshot() {
     assert!(!vote(&mut s, false, 1, &[]));
     assert!(vote(&mut s, true, 3, &[]));
     assert!(!vote(&mut s, true, 3, &[]));
-    let log = [42; storage::ENTRY];
+    let log = [1; storage::ENTRY];
     assert!(vote(&mut s, false, 3, &log));
     assert!(!vote(&mut s, false, 3, &[]));
     assert!(vote(&mut s, true, 7, &[]));
@@ -51,9 +51,9 @@ fn restart_fences_and_preserves_snapshot() {
     assert!(!vote(&mut s, true, 6, &[]));
     assert!(!vote(&mut s, false, 8, &[]));
     assert_eq!(s.log(), log);
-    assert!(vote(&mut s, false, 7, &[5; storage::ENTRY]));
+    assert!(vote(&mut s, false, 7, &[2; storage::ENTRY]));
     drop(s);
-    assert_eq!(open().log(), [5; storage::ENTRY]);
+    assert_eq!(open().log(), [2; storage::ENTRY]);
 }
 
 #[test]
@@ -71,4 +71,100 @@ fn exclusive_and_fail_closed() {
     assert!(catch_unwind(open).is_err());
     fs::write(&file, b"short").unwrap();
     assert!(catch_unwind(open).is_err());
+}
+
+#[test]
+fn crash_boundaries() {
+    if let Ok(dir) = std::env::var("VOTE_CHILD") {
+        let mut s = Store::open(dir.into(), vec![8]);
+        vote(&mut s, false, 7, &[2; storage::ENTRY]);
+        panic!("missed crash cut");
+    }
+    for stage in ["written", "synced", "renamed", "durable"] {
+        let root = dir(stage);
+        let mut s = Store::open(root.clone(), vec![8]);
+        assert!(vote(&mut s, true, 3, &[]));
+        assert!(vote(&mut s, false, 3, &[1; storage::ENTRY]));
+        assert!(vote(&mut s, true, 7, &[]));
+        drop(s);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runtime::crash_boundaries"])
+            .env("VOTE_CRASH", stage)
+            .env("VOTE_CHILD", &root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        let s = Store::open(root, vec![8]);
+        // A process exit after rename leaves the live filesystem on the new image.
+        let new = matches!(stage, "renamed" | "durable");
+        assert_eq!(read_terms(&s), (7, if new { 7 } else { 3 }));
+        assert_eq!(s.log(), [if new { 2 } else { 1 }; storage::ENTRY]);
+    }
+}
+
+#[test]
+fn byte_vectors() {
+    let n = 0x0102030405060708;
+    assert_eq!(wire::request(2, n), [2, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        wire::client(11, 0x01020304, 0x05060708),
+        [11, 1, 2, 3, 4, 5, 6, 7, 8]
+    );
+    assert_eq!(&wire::snapshot(0x51503031, n, 7)[..4], b"QP01");
+    assert_eq!(&wire::packet(0x41523031, 1, 2, 3)[..4], b"AR01");
+    for b in [0, 1, n, u64::MAX] {
+        for v in [0, 1, 0xabcdef01, u32::MAX] {
+            assert_eq!(wire::unrequest(wire::request(1, b)), (1, b));
+            assert_eq!(wire::unresponse(wire::response(1, b, !b, v)), (1, b, !b, v));
+            assert_eq!(wire::unjob(wire::job(v, 2, !v, 1)), (v, 2, !v, 1));
+            assert_eq!(wire::untimes(wire::times(b, !b)), (b, !b));
+            assert_eq!(wire::unpacket(wire::packet(v, 2, 3, !v)), (v, 2, 3, !v));
+            assert_eq!(wire::unsnapshot(wire::snapshot(v, b, !b)), (v, b, !b));
+            assert_eq!(wire::unlength(wire::length(v)), (v,));
+        }
+    }
+}
+#[test]
+fn validation_matrix() {
+    for n in [0, 29, storage::MAX as u32] {
+        assert!(wire::size_ok(n));
+    }
+    for n in [1, 28, 30, storage::MAX as u32 + 29, u32::MAX] {
+        assert!(!wire::size_ok(n));
+    }
+    for op in 0..=255 {
+        assert_eq!(wire::route(op, 5, true, true), (1..=3).contains(&op));
+        assert_eq!(wire::route(op, 5, true, false), op == 2);
+        assert!(!wire::route(op, 0, true, true));
+        assert!(!wire::route(op, 5, false, true));
+        assert_eq!(wire::valid_reply(2, 5, op, 5, 5, true), op <= 1);
+    }
+    assert!(!wire::valid_reply(1, 5, 1, 5, 5, true));
+    assert!(!wire::valid_reply(1, 5, 1, 5, 0, false));
+    assert!(!wire::valid_reply(2, 5, 1, 5, 4, true));
+    assert!(!wire::valid_reply(3, 5, 1, 5, 5, false));
+    assert!(!wire::valid_reply(3, 5, 1, 6, 5, true));
+    assert!(!wire::valid_worker(true, 0x41513031, 7));
+    assert!(!wire::valid_worker(false, 0x41513031, 0));
+    assert!(wire::valid_worker(true, 0x41523031, 1));
+}
+
+#[test]
+fn corrupt_but_mirrored() {
+    let root = dir("corrupt");
+    let open = || Store::open(root.clone(), vec![8]);
+    drop(open());
+    for (h, l, body) in [
+        (1, 2, vec![]),
+        (1, 0, vec![1; 29]),
+        (2, 1, vec![3; 29]),
+        (1, 1, vec![0; 28]),
+    ] {
+        let mut data = wire::snapshot(0x51503031, h, l).to_vec();
+        data.push(8);
+        data.extend(body);
+        data.extend(data.iter().copied().map(wire::mirror).collect::<Vec<_>>());
+        fs::write(root.join("vote"), data).unwrap();
+        assert!(catch_unwind(open).is_err());
+    }
 }

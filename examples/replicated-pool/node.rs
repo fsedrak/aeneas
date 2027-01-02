@@ -1,8 +1,8 @@
 //! Three durable voters, one candidate loop per process. The TCP peer
 //! network and client endpoint must be trusted and isolated.
-use crate::durable::transport::{decode, packet};
 use crate::durable::{self, Record};
 use crate::storage::{read_terms, Store, ENTRY, MAX};
+use crate::wire;
 use crate::{prefer, quorum, vote};
 use std::{
     collections::BTreeMap,
@@ -26,32 +26,27 @@ type Peers = [SocketAddr; 3];
 type Client = (u8, u32, u32, TcpStream);
 type Event = (u32, durable::Event);
 
-fn frame((id, (op, value, token, now, deadline)): Event) -> Vec<u8> {
-    let mut b = id.to_be_bytes().to_vec();
-    b.push(op);
-    b.extend(value.to_be_bytes());
-    b.extend(token.to_be_bytes());
-    b.extend(now.to_be_bytes());
-    b.extend(deadline.to_be_bytes());
-    b
-}
-fn word(b: &[u8]) -> u32 {
-    u32::from_be_bytes(b.try_into().unwrap())
-}
-fn long(b: &[u8]) -> u64 {
-    u64::from_be_bytes(b.try_into().unwrap())
-}
-fn event(b: &[u8]) -> Event {
-    (
-        word(&b[..4]),
-        (
-            b[4],
-            word(&b[5..9]),
-            word(&b[9..13]),
-            long(&b[13..21]),
-            long(&b[21..29]),
-        ),
+fn packet(reply: bool, id: u32, value: u32, epoch: u32) -> [u8; 16] {
+    wire::packet(
+        if reply { 0x41523031 } else { 0x41513031 },
+        id,
+        value,
+        epoch,
     )
+}
+fn decode(bytes: &[u8], reply: bool) -> Option<(u32, u32, u32)> {
+    let (magic, id, value, epoch) = wire::unpacket(bytes.try_into().ok()?);
+    wire::valid_worker(reply, magic, epoch).then_some((id, value, epoch))
+}
+fn frame((id, (op, v, t, n, d)): Event) -> Vec<u8> {
+    let mut bytes = wire::job(id, op, v, t).to_vec();
+    bytes.extend(wire::times(n, d));
+    bytes
+}
+fn event(bytes: &[u8]) -> Event {
+    let (id, op, v, t) = wire::unjob(bytes[..13].try_into().unwrap());
+    let (n, d) = wire::untimes(bytes[13..].try_into().unwrap());
+    (id, (op, v, t, n, d))
 }
 fn apply(rows: &mut BTreeMap<u32, Record>, (id, cmd): Event) -> bool {
     let (next, send) = durable::transition(rows.get(&id).copied().unwrap_or_default(), cmd);
@@ -80,10 +75,12 @@ struct Response {
 }
 fn respond(state: &Shared, op: u8, b: u64, log: &[u8]) -> Response {
     let mut local = state.lock().unwrap();
-    let yes = match op {
-        PREPARE | ACCEPT => vote(&mut local.disk, op == PREPARE, b, log),
-        PING => read_terms(&local.disk) == (b, b) && b != 0,
-        _ => false,
+    let (h, l) = read_terms(&local.disk);
+    let (change, prepare, pong) = wire::action(op, b, h, l);
+    let yes = if change {
+        vote(&mut local.disk, prepare, b, log)
+    } else {
+        pong
     };
     if yes {
         local.contact = Instant::now();
@@ -102,16 +99,19 @@ fn respond(state: &Shared, op: u8, b: u64, log: &[u8]) -> Response {
     }
 }
 
-fn read_log(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
-    let mut len = [0; 4];
-    stream.read_exact(&mut len)?;
-    let n = word(&len) as usize;
-    if n > MAX || n % ENTRY != 0 {
-        return Err(io::ErrorKind::InvalidData.into());
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+fn read_log(stream: &mut TcpStream, n: u32) -> io::Result<Vec<u8>> {
+    if !wire::size_ok(n) {
+        return Err(invalid());
     }
-    let mut b = vec![0; n];
-    stream.read_exact(&mut b)?;
-    Ok(b)
+    let mut bytes = vec![0; n as usize];
+    stream.read_exact(&mut bytes)?;
+    if !crate::storage::valid_log(&bytes) {
+        return Err(invalid());
+    }
+    Ok(bytes)
 }
 fn timeout(stream: &TcpStream, d: Duration) -> io::Result<()> {
     stream.set_read_timeout(Some(d))?;
@@ -127,46 +127,120 @@ fn serve(
     timeout(&s, RPC)?;
     let mut h = [0; 9];
     s.read_exact(&mut h)?;
-    let op = h[0];
+    let (op, id, v) = wire::unclient(h);
     if matches!(op, STATUS | SUBMIT | GET) {
-        let _ = tx.send((op, word(&h[1..5]), word(&h[5..9]), s));
+        let _ = tx.send((op, id, v, s));
         return Ok(());
     }
-    let b = long(&h[1..]);
+    let (_, b) = wire::unrequest(h);
     let mut membership = vec![0; cluster.len()];
     s.read_exact(&mut membership)?;
-    if membership != cluster || b == 0 || !matches!(op, PREPARE | ACCEPT | PING) {
-        return Ok(());
+    if membership != cluster {
+        return Err(invalid());
     }
-    let log = read_log(&mut s)?;
-    if op != ACCEPT && !log.is_empty() {
-        return Ok(());
+    let mut len = [0; 4];
+    s.read_exact(&mut len)?;
+    let log = read_log(&mut s, wire::unlength(len).0)?;
+    let mut ctx = Inbound {
+        stream: s,
+        state,
+        op,
+        b,
+        log,
+        member: membership == cluster,
+        response: None,
+        result: Err(invalid()),
+    };
+    handle_rpc(&mut ctx);
+    ctx.result
+}
+
+struct Inbound {
+    stream: TcpStream,
+    state: Shared,
+    op: u8,
+    b: u64,
+    log: Vec<u8>,
+    member: bool,
+    response: Option<Response>,
+    result: io::Result<()>,
+}
+fn admitted(c: &mut Inbound) -> bool {
+    wire::route(c.op, c.b, c.member, c.log.is_empty())
+}
+fn process_vote(c: &mut Inbound) {
+    c.response = Some(respond(&c.state, c.op, c.b, &c.log));
+}
+fn send_reply(c: &mut Inbound) {
+    let r = c.response.take().unwrap();
+    let head = wire::response(u8::from(r.yes), r.high, r.accepted, r.log.len() as u32);
+    c.result = c
+        .stream
+        .write_all(&head)
+        .and_then(|_| c.stream.write_all(&r.log));
+}
+fn handle_rpc(c: &mut Inbound) {
+    if admitted(c) {
+        process_vote(c);
+        send_reply(c);
     }
-    let r = respond(&state, op, b, &log);
-    let mut bytes = vec![u8::from(r.yes)];
-    bytes.extend(r.high.to_be_bytes());
-    bytes.extend(r.accepted.to_be_bytes());
-    bytes.extend((r.log.len() as u32).to_be_bytes());
-    bytes.extend(r.log);
-    s.write_all(&bytes)
+}
+
+struct Outbound<'a> {
+    stream: TcpStream,
+    op: u8,
+    b: u64,
+    cluster: &'a [u8],
+    log: &'a [u8],
+    head: [u8; 21],
+    result: io::Result<Response>,
+}
+fn send_request(c: &mut Outbound) -> bool {
+    let mut bytes = wire::request(c.op, c.b).to_vec();
+    bytes.extend(c.cluster);
+    bytes.extend(wire::length(c.log.len() as u32));
+    bytes.extend(c.log);
+    c.stream.write_all(&bytes).is_ok()
+}
+fn receive_reply(c: &mut Outbound) -> bool {
+    c.stream.read_exact(&mut c.head).is_ok()
+}
+fn valid_header(c: &mut Outbound) -> bool {
+    let (ack, h, l, n) = wire::unresponse(c.head);
+    wire::valid_reply(c.op, c.b, ack, h, l, n == 0)
+}
+fn read_payload(c: &mut Outbound) {
+    let (ack, high, accepted, n) = wire::unresponse(c.head);
+    c.result = read_log(&mut c.stream, n).map(|log| Response {
+        yes: ack == 1,
+        high,
+        accepted,
+        log,
+    });
+}
+fn exchange(c: &mut Outbound) {
+    if send_request(c) {
+        if receive_reply(c) {
+            if valid_header(c) {
+                read_payload(c);
+            }
+        }
+    }
 }
 fn rpc(peer: SocketAddr, cluster: &[u8], op: u8, b: u64, log: &[u8]) -> io::Result<Response> {
-    let mut s = TcpStream::connect_timeout(&peer, RPC)?;
-    timeout(&s, RPC)?;
-    let mut bytes = vec![op];
-    bytes.extend(b.to_be_bytes());
-    bytes.extend(cluster);
-    bytes.extend((log.len() as u32).to_be_bytes());
-    bytes.extend(log);
-    s.write_all(&bytes)?;
-    let mut h = [0; 17];
-    s.read_exact(&mut h)?;
-    Ok(Response {
-        yes: h[0] == 1,
-        high: long(&h[1..9]),
-        accepted: long(&h[9..]),
-        log: read_log(&mut s)?,
-    })
+    let stream = TcpStream::connect_timeout(&peer, RPC)?;
+    timeout(&stream, RPC)?;
+    let mut ctx = Outbound {
+        stream,
+        op,
+        b,
+        cluster,
+        log,
+        head: [0; 21],
+        result: Err(invalid()),
+    };
+    exchange(&mut ctx);
+    ctx.result
 }
 fn majority(v: [bool; 3]) -> bool {
     quorum(v[0], v[1], v[2])
@@ -352,15 +426,8 @@ pub fn start() -> io::Result<()> {
             );
             let mut s = TcpStream::connect_timeout(&a[2].parse().unwrap(), Duration::from_secs(2))?;
             timeout(&s, Duration::from_secs(5))?;
-            let mut b = vec![op];
-            for i in 3..5 {
-                b.extend(
-                    a.get(i)
-                        .map(|x| x.parse::<u32>().unwrap())
-                        .unwrap_or(0)
-                        .to_be_bytes(),
-                );
-            }
+            let arg = |i: usize| a.get(i).map(|x| x.parse::<u32>().unwrap()).unwrap_or(0);
+            let b = wire::client(op, arg(3), arg(4));
             s.write_all(&b)?;
             let mut out = String::new();
             s.read_to_string(&mut out)?;

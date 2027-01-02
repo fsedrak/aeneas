@@ -41,3 +41,5 @@ mod node;
 pub fn main() -> std::io::Result<()> {
     node::start()
 }
+
+pub mod wire;

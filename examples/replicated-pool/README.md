@@ -96,7 +96,7 @@ checks the local callee and switch operand, and emits both branches,
 returns, loop back edges and breaks in
 [ReplicaProgram](../../backends/lean/Aeneas/Concurrent/ReplicaProgram.lean).
 The supported fragment uses one mutable context per routine. Unrecognized
-calls and control shapes fail extraction. The nine routines cover the
+calls and control shapes fail extraction. The driver routines cover the
 TCP listener, UDP worker, coordinator inbox, heartbeat, election poll,
 prepare and accept scans, campaign and client gate.
 
@@ -132,16 +132,64 @@ prepare quorum forces increasing ballots between non-overlapping calls.
 Transport errors and timeouts are indeterminate outcomes, modeled as pending
 calls. Diagnostic `status` is excluded.
 
+### Byte codecs and RPCs
+
+[wire.rs](wire.rs) is compiled into the executable. The test harness also
+translates the same file independently with the standard Lean backend.
+[WireProof](../../backends/lean/Aeneas/Concurrent/WireProof.lean) proves
+big-endian round trips for all fixed-width fields, the length bound and
+alignment check, worker direction and generation checks, and the vote
+and recovery predicates.
+
+| Record | Bytes | Fields in order |
+|---|---:|---|
+| Client request | 9 | opcode, ID, value |
+| Peer request | 9 + membership + 4 + payload | opcode, ballot, ordered membership, length, log |
+| Peer response | 21 + payload | acknowledgment, promise, accepted ballot, length, log |
+| Job | 29 | ID, opcode, value, token, sampled time, deadline |
+| UDP | 16 | direction magic, ID, value, generation |
+| Snapshot | 2 × (20 + identity + log) | QP01, promise, accepted ballot, identity, log, then a complemented copy |
+
+The peer receiver checks membership, exact reads, lengths and job tags
+before touching the voter. Prepare and heartbeat requests cannot carry a
+log. A positive accept or heartbeat response must be empty and report the
+requested ballot in both terms. A prepare reply must report a lower accepted
+ballot. The protocol and on-disk formats remain compatible with the preceding
+milestone. Human-readable client responses and local diagnostics are outside
+the binary codec proof.
+
+[Transport](../../backends/lean/Aeneas/Concurrent/Transport.lean) checks
+the inbound and outbound control paths and models all prefixes of the
+extracted persistence sequence. The extractor also checks calls in the
+filesystem and RPC adapters, including the actual sync and rename calls.
+A successful change creates and writes a pending snapshot, syncs its file,
+replaces the vote file, then syncs its parent directory. A failure before
+rename retains the previous image. A crash between rename and the directory
+barrier may expose either complete image under the storage assumptions.
+Only the new image survives after the barrier.
+
+[RoundTrip](../../backends/lean/Aeneas/Concurrent/RoundTrip.lean) proves
+that prepare retains the accepted log, accept installs the proposal, and
+the validated positive reply agrees with the voter specification.
+`tcp_verified` lifts that equivalence through reachable protocol states,
+chosen ballots, encoded job replay and the existing pool model. The log
+byte arguments and size are parameters of the RPC proof. The scheduling
+model still associates each ballot with its unique proposed log. UDP
+round trips compose with the existing extracted identity worker proof.
+
 ### Assumptions
 
-The control-flow extraction treats operations on a context as effects.
-Their implementations still supply the I/O contracts. These include
-correct peer identity, codecs, RPC results, scan cursor advancement,
-ballot allocation, clock samples, worker dispatch, atomic disk writes,
-matching a reply to its invocation and reading back the committed log.
-The proofs assume these effects produce the described schedules.
-There is no verification of OS sockets, scheduling, filesystem behavior,
-wall-clock lease deadlines or exactly-once external side effects.
+These are conditional software proofs. The trusted adapters supply exact
+framing and byte slicing, the expected membership and identity, matching
+request and reply streams, accurate lengths, and the association between a
+proposal and its payload. The call checks constrain the adapters but do
+not verify every argument of every filesystem or socket call. The model
+assumes exclusive writers, durable sync, atomic same-directory rename and
+fail-stop errors. It does not model faulty hardware or malicious peers.
+The complemented copy detects accidental mismatches and provides no
+authentication. The scheduler, clock samples and OS implementations
+remain external. Lease deadlines depend on sampled time, and workers
+can repeat external side effects.
 
 Use a private trusted network. Membership checks provide no authentication.
 Keep the same ordered peer list and a separate persistent directory per ID.
@@ -154,7 +202,10 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs Rust tests and six local process scenarios.
+toolchains. `--runtime-only` runs Rust tests and eight local process scenarios.
+They include fragmented frames, malformed replies, stale ballots, restart
+and failover. The Rust tests also exit at four storage cut points. These
+simulate process loss while the OS is running. Power loss is modeled in Lean.
 The concurrency test checks six overlapping calls per batch against all
 legal serial orders, with three batches before failover and three after.
 Negative controls include a stale read, a fabricated value and an overwrite.

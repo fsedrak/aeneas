@@ -5,6 +5,9 @@ public import Aeneas.Concurrent.ReplicaIR
 namespace extracted_replica
 def program : List Aeneas.Concurrent.Replica.Op := [.read, .decide, .sync, .reply]
 open Aeneas.Concurrent.Replica
+def handle_rpc : Code := (.test .admitted (.act .process_vote (.act .send_reply .stop)) .stop)
+def exchange : Code := (.test .send_request (.test .receive_reply (.test .valid_header (.act .read_payload .stop) .stop) .stop) .stop)
+def flush : Code := (.act .create_pending (.act .write_pending (.act .sync_pending (.act .replace_vote (.act .sync_parent .stop)))))
 def heartbeat_loop : Code := (.repeatBody (.test .more_peers (.act .ping .again) .leave) .stop)
 def inbox_loop : Code := (.repeatBody (.test .receive_result (.test .current_result (.act .commit_result .stop) .again) .leave) .stop)
 def listen_loop : Code := (.repeatBody (.test .receive_tcp (.act .dispatch .again) .again) .stop)

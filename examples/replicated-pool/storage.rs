@@ -1,3 +1,4 @@
+use crate::wire;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -37,16 +38,33 @@ impl Store {
             accepted: 0,
             log: Vec::new(),
         };
-        match fs::read(s.root.join("vote")) {
-            Ok(bytes) => {
-                assert!(bytes.len() >= 40 && bytes.len() % 2 == 0);
-                let get = |i| u64::from_be_bytes(bytes[i..i + 8].try_into().unwrap());
-                s.promised = get(4);
-                s.accepted = get(12);
-                s.log = bytes[20 + s.identity.len()..bytes.len() / 2].to_vec();
-                assert!(s.log.len() <= MAX && s.log.len() % ENTRY == 0);
-                assert!(s.accepted <= s.promised && (s.accepted > 0 || s.log.is_empty()));
-                assert_eq!(bytes, s.encode(), "invalid replica state or membership");
+        let path = s.root.join("vote");
+        match fs::metadata(&path) {
+            Ok(meta) => {
+                let prefix = 20 + s.identity.len();
+                assert!(meta.len() <= (2 * (prefix + MAX)) as u64);
+                let bytes = fs::read(path).unwrap();
+                assert!(bytes.len() >= 2 * prefix && bytes.len() % 2 == 0);
+                let (data, check) = bytes.split_at(bytes.len() / 2);
+                let (magic, high, last) = wire::unsnapshot(data[..20].try_into().unwrap());
+                let log = &data[prefix..];
+                assert!(valid_log(log));
+                assert!(
+                    wire::recovery(
+                        magic,
+                        high,
+                        last,
+                        log.is_empty(),
+                        data[20..prefix] == s.identity,
+                        data.iter()
+                            .map(|x| wire::mirror(*x))
+                            .eq(check.iter().copied())
+                    ),
+                    "invalid replica state or membership"
+                );
+                s.promised = high;
+                s.accepted = last;
+                s.log = log.to_vec();
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => s.sync(),
             Err(e) => panic!("read state: {e}"),
@@ -57,23 +75,70 @@ impl Store {
         &self.log
     }
     fn encode(&self) -> Vec<u8> {
-        let mut b = b"QP01".to_vec();
-        b.extend(self.promised.to_be_bytes());
-        b.extend(self.accepted.to_be_bytes());
+        let mut b = wire::snapshot(0x51503031, self.promised, self.accepted).to_vec();
         b.extend(&self.identity);
         b.extend(&self.log);
         for i in 0..b.len() {
-            b.push(!b[i]);
+            b.push(wire::mirror(b[i]));
         }
         b
     }
     fn sync(&self) {
-        let tmp = self.root.join("pending");
-        let mut f = File::create(&tmp).unwrap();
-        f.write_all(&self.encode()).unwrap();
-        f.sync_all().unwrap();
-        fs::rename(tmp, self.root.join("vote")).unwrap();
-        self.directory.sync_all().unwrap();
+        flush(&mut Flush {
+            store: self,
+            file: None,
+        });
+    }
+}
+
+pub fn valid_log(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX
+        && wire::size_ok(bytes.len() as u32)
+        && bytes.chunks_exact(ENTRY).all(|entry| entry[4] <= 2)
+}
+
+struct Flush<'a> {
+    store: &'a Store,
+    file: Option<File>,
+}
+fn create_pending(c: &mut Flush) {
+    c.file = Some(File::create(c.store.root.join("pending")).unwrap());
+}
+fn write_pending(c: &mut Flush) {
+    c.file
+        .as_mut()
+        .unwrap()
+        .write_all(&c.store.encode())
+        .unwrap();
+    #[cfg(test)]
+    crash("written");
+}
+fn sync_pending(c: &mut Flush) {
+    c.file.as_ref().unwrap().sync_all().unwrap();
+    #[cfg(test)]
+    crash("synced");
+}
+fn replace_vote(c: &mut Flush) {
+    fs::rename(c.store.root.join("pending"), c.store.root.join("vote")).unwrap();
+    #[cfg(test)]
+    crash("renamed");
+}
+fn sync_parent(c: &mut Flush) {
+    c.store.directory.sync_all().unwrap();
+    #[cfg(test)]
+    crash("durable");
+}
+fn flush(c: &mut Flush) {
+    create_pending(c);
+    write_pending(c);
+    sync_pending(c);
+    replace_vote(c);
+    sync_parent(c);
+}
+#[cfg(test)]
+fn crash(stage: &str) {
+    if std::env::var("VOTE_CRASH").as_deref() == Ok(stage) {
+        std::process::exit(86);
     }
 }
 pub fn read_terms(s: &Store) -> (u64, u64) {
@@ -81,11 +146,12 @@ pub fn read_terms(s: &Store) -> (u64, u64) {
 }
 
 pub(super) fn save(s: &mut Store, high: u64, last: u64, log: &[u8]) {
-    if (high, last) == read_terms(s) {
+    let (changed, replace) = wire::changes(s.promised, s.accepted, high, last);
+    if !changed {
         return;
     }
-    if last != s.accepted {
-        assert!(log.len() <= MAX && log.len() % ENTRY == 0);
+    if replace {
+        assert!(valid_log(log));
         s.log = log.to_vec();
     }
     s.promised = high;

@@ -236,11 +236,90 @@ def concurrent(c):
     for key, prior in enumerate(winners):
         assert c.call(last, "get", key) == f"OK {key} {prior} 0 false"
 
-for case in ("concurrent","invalid","failover","local","chosen","worker"):
+
+def peer_rpc(c):
+    import struct
+    c.start(0)
+    wait(lambda: c.call(0,"status"))
+    host,port=c.addr[0].split(":")
+    group=("v1|["+", ".join(c.addr[:3])+"]|").encode()
+
+    def send(op,ballot,body=b"",size=None):
+        packet=(struct.pack(">BQ",op,ballot)+group+
+                struct.pack(">I",len(body) if size is None else size)+body)
+        with socket.create_connection((host,int(port)),timeout=2) as s:
+            # Exercise read_exact across a split header and payload.
+            s.sendall(packet[:5])
+            s.sendall(packet[5:])
+            s.shutdown(socket.SHUT_WR)
+            reply=b""
+            while True:
+                try:
+                    data=s.recv(4096)
+                except ConnectionResetError:
+                    break
+                if not data:
+                    break
+                reply+=data
+            return reply
+
+    def response(ok,h,l,log=b""):
+        return struct.pack(">BQQI",ok,h,l,len(log))+log
+
+    log=struct.pack(">IBIIQQ",7,0,42,0,0,0)
+    assert send(1,300)==response(1,300,0)
+    for op,b,body,size in [(1,0,b"",0),(4,400,b"",0),(1,400,log,29),
+                          (2,300,b"",2**32-1),(2,300,b"X",1),
+                          (2,300,log[:-1],29),(2,300,b"X"*29,29)]:
+        assert send(op,b,body,size)==b""
+    assert send(2,300,log)==response(1,300,300)
+    assert send(2,300,b"")==response(0,300,300)
+    assert send(3,300)==response(1,300,300)
+    assert send(1,299)==response(0,300,300)
+    assert send(1,600)==response(1,600,300,log)
+    assert send(3,300)==response(0,600,300)
+    c.kill(0)
+    c.start(0)
+    wait(lambda: c.call(0,"status"))
+    assert send(1,900)==response(1,900,300,log)
+
+
+def malformed_reply(c):
+    """A peer supplying an illegal accept payload cannot complete a round."""
+    import struct
+    host, port = c.addr[1].split(":")
+    with socket.socket() as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((host, int(port)))
+        server.listen()
+        server.settimeout(5)
+        c.start(0)
+        group = ("v1|[" + ", ".join(c.addr[:3]) + "]|").encode()
+        for phase in (1, 2):
+            conn, _ = server.accept()
+            with conn:
+                conn.settimeout(2)
+                with conn.makefile("rb") as stream:
+                    op, ballot = struct.unpack(">BQ", stream.read(9))
+                    assert op == phase and stream.read(len(group)) == group
+                    assert stream.read(4) == bytes(4)
+                    if phase == 1:
+                        conn.sendall(struct.pack(">BQQI", 1, ballot, 0, 0))
+                    else:
+                        conn.sendall(struct.pack(">BQQI", 1, ballot, ballot, 29) + bytes(29))
+        assert c.call(0, "status").startswith("follower ")
+        assert c.call(0, "get", 1) == "NO_QUORUM"
+    c.start(2)
+    leader = c.leader([0,2])
+    assert c.call(leader, "submit", 1, 17) == "OK 1 17 0 false"
+
+for case in ("malformed_reply","peer_rpc","concurrent","invalid","failover","local","chosen","worker"):
     with tempfile.TemporaryDirectory() as root:
         c=Cluster(root,case=="worker")
         try:
-            if case=="concurrent": concurrent(c)
+            if case=="malformed_reply": malformed_reply(c)
+            elif case=="peer_rpc": peer_rpc(c)
+            elif case=="concurrent": concurrent(c)
             elif case=="invalid": invalid(c)
             elif case=="failover": failover(c)
             elif case=="worker": worker(c)

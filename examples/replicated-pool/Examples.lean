@@ -1,4 +1,4 @@
-import Aeneas.Concurrent.Timed
+import Aeneas.Concurrent.RoundTrip
 open Aeneas.Std Aeneas.Concurrent.Replica
 
 def first : State Entry := promise (promise {} .a 3#u64) .b 3#u64
@@ -236,3 +236,58 @@ end ExampleHistory
 #print axioms Client.real_time
 #print axioms Client.erasure
 #print axioms Client.client_linearizability
+
+
+namespace TransportChecks
+
+example : wire.route 1#u8 7#u64 true false = .ok false := by simp [wire.route]
+example : wire.valid_reply 2#u8 7#u64 1#u8 7#u64 7#u64 false = .ok false := by
+  simp [wire.valid_reply]
+example : wire.recovery 1364209713#u32 3#u64 4#u64 true true true = .ok false := by
+  simp [wire.recovery]
+example : wire.size_ok 29#u32 = .ok true := (Wire.aligned _).mpr (by decide)
+example : wire.size_ok 30#u32 ≠ .ok true := by rw [Ne,Wire.aligned]; decide
+example : Transport.reboot false true false (Transport.afterCut 4) = some false := rfl
+example : Transport.reboot false true false (Transport.afterCut 5) = some true := rfl
+example : Transport.transaction true 3#u64 ⟨0#u64,0#u64,[]⟩ [] false = .ok none :=
+  Transport.foreign_peer _ _ _ _
+
+end TransportChecks
+
+#print axioms Wire.request_roundtrip
+#print axioms Wire.response_roundtrip
+#print axioms Wire.client_roundtrip
+#print axioms Wire.packet_roundtrip
+#print axioms Wire.job_roundtrip
+#print axioms Wire.times_roundtrip
+#print axioms Wire.snapshot_roundtrip
+#print axioms Wire.length_roundtrip
+#print axioms Wire.admission
+#print axioms Wire.response_valid
+#print axioms Wire.worker_valid
+#print axioms Wire.restore
+#print axioms Wire.change
+#print axioms Wire.mirror
+#print axioms Wire.aligned
+#print axioms Transport.server
+#print axioms Transport.client_gate
+#print axioms Transport.classified
+#print axioms Transport.barriers
+#print axioms Transport.crash_atomic
+#print axioms Transport.durable
+#print axioms Transport.rejected
+#print axioms Transport.process
+#print axioms Transport.installed_log
+#print axioms Transport.foreign_peer
+#print axioms Transport.ack
+#print axioms Transport.deliver
+#print axioms Transport.entry_eq
+#print axioms Transport.log_eq
+#print axioms Transport.completed
+#print axioms Transport.snapshot_valid
+#print axioms Transport.ping
+#print axioms Transport.worker_exchange
+#print axioms Transport.allow_tcp
+#print axioms Transport.step_tcp
+#print axioms Transport.reach_tcp
+#print axioms Transport.tcp_verified

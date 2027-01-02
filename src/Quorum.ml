@@ -20,44 +20,220 @@ type origin =
   | Ack
   | Unit
 
+(* Reject driver primitives whose normal path has lost the operation that
+   justifies its effect label. Only the external calls below and the named
+   local adapters are in the contract. *)
+let check_calls ?(internal = false) c f expected =
+  let calls = ref [] in
+  let check =
+    object
+      inherit [_] iter_statement as super
+      method! visit_statement _ st = super#visit_statement st.span st
+
+      method! visit_Call span call _ _ =
+        let callee =
+          match call.func with
+          | FnOpRegular { kind = Fun id; _ } -> (
+              match FunDeclId.Map.find_opt id c.fun_decls with
+              | Some (Ok fn)
+                when (internal && not fn.item_meta.is_local)
+                     || not fn.signature.is_unsafe -> path fn
+              | _ -> reject span "unsafe or missing primitive")
+          | _ -> reject span "indirect primitive"
+        in
+        if (not internal) || String.starts_with ~prefix:(c.name ^ "::") callee
+        then calls := callee :: !calls
+    end
+  in
+  let block = (body f).body in
+  check#visit_block block.span block;
+  if List.rev !calls <> expected then
+    reject block.span
+      ("unexpected primitive calls in " ^ path f ^ ": "
+      ^ String.concat "," (List.rev !calls))
+
 (* Lower the normal control flow of the driver's single-context routines.
    Preserve both switch arms, early returns and the innermost back edge.
    The effect implementations remain at the I/O boundary. *)
 let controls (c : crate) =
-  let lookup n = BatchPool.find c ("node::" ^ n) in
-  let effects =
+  let disk =
     [
-      "more_peers";
-      "ping";
-      "receive_result";
-      "current_result";
-      "commit_result";
-      "receive_tcp";
-      "dispatch";
-      "receive_udp";
-      "reply_udp";
-      "refresh";
-      "expired";
-      "pulse";
-      "jobs";
-      "elect";
-      "clients";
-      "more";
-      "prepare_peer";
-      "accept_peer";
-      "prepare_loop";
-      "accept_loop";
-      "local_accept";
-      "promises";
-      "accepted";
-      "install";
-      "serving";
-      "writing";
-      "read_round";
-      "submit_round";
-      "answer_client";
+      "create_pending";
+      "write_pending";
+      "sync_pending";
+      "replace_vote";
+      "sync_parent";
     ]
   in
+  let lookup n =
+    BatchPool.find c
+      ((if List.mem n ("flush" :: disk) then "storage::" else "node::") ^ n)
+  in
+  let effects =
+    disk
+    @ [
+        "admitted";
+        "process_vote";
+        "send_reply";
+        "send_request";
+        "receive_reply";
+        "valid_header";
+        "read_payload";
+      ]
+    @ [
+        "more_peers";
+        "ping";
+        "receive_result";
+        "current_result";
+        "commit_result";
+        "receive_tcp";
+        "dispatch";
+        "receive_udp";
+        "reply_udp";
+        "refresh";
+        "expired";
+        "pulse";
+        "jobs";
+        "elect";
+        "clients";
+        "more";
+        "prepare_peer";
+        "accept_peer";
+        "prepare_loop";
+        "accept_loop";
+        "local_accept";
+        "promises";
+        "accepted";
+        "install";
+        "serving";
+        "writing";
+        "read_round";
+        "submit_round";
+        "answer_client";
+      ]
+  in
+  let local_path n = c.name ^ "::" ^ n in
+  (* Check that the surrounding Rust adapters actually use the lowered
+     routines and the codec functions from the standalone wire crate. *)
+  List.iter
+    (fun (name, deps) ->
+      let f =
+        BatchPool.functions c
+        |> List.filter (fun (f : fun_decl) ->
+               f.item_meta.is_local
+               && path f = local_path name
+               && f.signature.inputs <> []
+               &&
+               match f.body with
+               | StructuredBody _ -> true
+               | _ -> false)
+        |> BatchPool.one name
+      in
+      check_calls ~internal:true c f (List.map local_path deps))
+    [
+      ( "storage::save",
+        [ "wire::changes"; "storage::valid_log"; "storage::sync" ] );
+      ("storage::sync", [ "storage::flush" ]);
+      ( "storage::open",
+        [
+          "storage::sync";
+          "wire::unsnapshot";
+          "storage::valid_log";
+          "wire::recovery";
+        ] );
+      ("storage::encode", [ "wire::snapshot"; "wire::mirror" ]);
+      ("storage::valid_log", [ "wire::size_ok" ]);
+      ("node::frame", [ "wire::job"; "wire::times" ]);
+      ("node::event", [ "wire::unjob"; "wire::untimes" ]);
+      ("node::packet", [ "wire::packet" ]);
+      ("node::decode", [ "wire::unpacket"; "wire::valid_worker" ]);
+      ( "node::serve",
+        [
+          "node::timeout";
+          "wire::unclient";
+          "wire::unrequest";
+          "node::invalid";
+          "wire::unlength";
+          "node::read_log";
+          "node::invalid";
+          "node::handle_rpc";
+        ] );
+      ("node::admitted", [ "wire::route" ]);
+      ("node::rpc", [ "node::timeout"; "node::invalid"; "node::exchange" ]);
+      ( "node::respond",
+        [
+          "storage::read_terms";
+          "wire::action";
+          "vote";
+          "storage::read_terms";
+          "storage::log";
+        ] );
+    ];
+  let unwrap = "core::result::unwrap"
+  and join = [ "std::path::deref"; "std::path::join" ] in
+  List.iter
+    (fun (n, seq) -> check_calls c (lookup n) seq)
+    [
+      ("create_pending", join @ [ "std::fs::create"; unwrap ]);
+      ( "write_pending",
+        [
+          "core::option::as_mut";
+          "core::option::unwrap";
+          local_path "storage::encode";
+          "alloc::vec::deref";
+          "core::io::write::Write::write_all";
+          unwrap;
+        ] );
+      ( "sync_pending",
+        [
+          "core::option::as_ref";
+          "core::option::unwrap";
+          "std::fs::sync_all";
+          unwrap;
+        ] );
+      ("replace_vote", join @ join @ [ "std::fs::rename"; unwrap ]);
+      ("sync_parent", [ "std::fs::sync_all"; unwrap ]);
+      ( "valid_header",
+        [ local_path "wire::unresponse"; local_path "wire::valid_reply" ] );
+      ("process_vote", [ "alloc::vec::deref"; local_path "node::respond" ]);
+      ( "read_payload",
+        [
+          local_path "wire::unresponse";
+          local_path "node::read_log";
+          "core::result::map";
+        ] );
+      ( "receive_reply",
+        [
+          "core::array::as_mut_slice";
+          "alloc::io::read::Read::read_exact";
+          "core::result::is_ok";
+        ] );
+      ( "send_request",
+        [
+          local_path "wire::request";
+          "core::array::as_slice";
+          "alloc::slice::to_vec";
+          "alloc::vec::extend";
+          "core::slice::len";
+          local_path "wire::length";
+          "alloc::vec::extend";
+          "alloc::vec::extend";
+          "alloc::vec::deref";
+          "core::io::write::Write::write_all";
+          "core::result::is_ok";
+        ] );
+      ( "send_reply",
+        [
+          "core::option::take";
+          "core::option::unwrap";
+          "core::convert::num::from";
+          "alloc::vec::len";
+          local_path "wire::response";
+          "core::array::as_slice";
+          "core::io::write::Write::write_all";
+          "core::result::and_then";
+        ] );
+    ];
   let ids = List.map (fun n -> ((lookup n).def_id, n)) effects in
   let lower n =
     let f = lookup n in
@@ -147,6 +323,9 @@ let controls (c : crate) =
   in
   List.map lower
     [
+      "handle_rpc";
+      "exchange";
+      "flush";
       "heartbeat_loop";
       "inbox_loop";
       "listen_loop";
