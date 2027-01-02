@@ -1,4 +1,4 @@
-import Aeneas.Concurrent.AdapterProof
+import Aeneas.Concurrent.ClientRefinement
 open Aeneas.Std Aeneas.Concurrent.Replica
 
 def first : State Entry := promise (promise {} .a 3#u64) .b 3#u64
@@ -116,7 +116,7 @@ def awake (t : Nat) : Sample where
   floor := 0#u64
   ballot := 3#u64
 
-example : Stable awake 0 650 (fun _ => True) := by
+theorem electionSample : Stable awake 0 650 (fun _ => True) := by
   have due (n) : attempts 650 (awake n) ↔ n = 0 := by
     simp [attempts,polling,awake]
     split <;> simp_all
@@ -332,3 +332,132 @@ end TransportChecks
 #print axioms Adapter.io_verified
 #print axioms Adapter.reload_exact
 #print axioms Adapter.restart
+
+namespace RetryExamples
+open Client.Retry
+open ExampleHistory
+
+def collapse : Group h h where
+  tag _ := 3#u64
+  request _ := rfl
+  invoked _ _ := rfl
+  start _ := le_rfl
+  unique _ _ _ _ _ bad := by contradiction
+  results := rfl
+  distinct := by simp [h]
+  record _ _ := ⟨le_rfl,rfl⟩
+
+example : compact collapse [1#u64,2#u64,3#u64] = [3#u64] := by decide
+example : disk h (compact collapse [1#u64,2#u64,3#u64]) =
+    disk h [1#u64,2#u64,3#u64] := replay collapse _ (by decide)
+example : Atomic h := logical collapse (client_linearizability sample)
+example : retry.observe 7#u32 (some 42#u32) (.Found 7#u32 13#u32 1#u32 false) =
+    .ok (some (.Stored 7#u32 13#u32)) := by rfl
+example : retry.observe 7#u32 none (.Found 7#u32 13#u32 8#u32 true) =
+    .ok (some (.Row 7#u32 13#u32 8#u32 true)) := by rfl
+example : retry.observe 7#u32 none (.Found 8#u32 13#u32 8#u32 true) =
+    .ok none := wrong_key _ _ _ _ _ _ (by decide)
+
+def online : Trial where
+  server := .a
+  connected := true
+  serving := true
+  intact := true
+  capacity := true
+  state := {}
+  ballot := 3#u64
+  live _ := True
+  row := {present := true,value := 42#u32}
+
+example : ¬ready {online with live := fun i => i = .a} 0 none :=
+  minority _ _ _ (by simp [majority])
+example : ¬ready {online with intact := false} 0 (some 42#u32) := by simp [ready_iff]
+example : ¬ready {online with capacity := false} 0 (some 42#u32) := by simp [ready_iff]
+example : ¬ready {online with connected := false} 0 none := by simp [ready_iff]
+example : ¬ready {online with serving := false} 0 none := by simp [ready_iff]
+
+/-- A pending first call, two other peers and a successful retry. -/
+def attempts4 : retry.Exchange Nat where
+  attempt n _ _ _ := .ok (if n < 3 then .Pending else .Found 7#u32 42#u32 9#u32 true, n+1)
+
+example : retry.run attempts4 0 7#u32 (some 42#u32) = .ok (.Stored 7#u32 42#u32,4) := by
+  apply extracted (n := 0) (m := 3)
+  exact .again (t := 1) (r := .Pending) rfl rfl
+    (.again (t := 2) (r := .Pending) rfl rfl
+      (.again (t := 3) (r := .Pending) rfl rfl
+        (.stop (r := .Found 7#u32 42#u32 9#u32 true) rfl rfl)))
+
+example : Tick h states 4 (states 5) := .interrupt (.crash .a)
+example : Tick h states 5 (states 6) := .interrupt (.restart .a)
+example : Tick h states 6 (states 7) := .interrupt .timeout
+def trial (n : Nat) : Trial :=
+  {online with connected := decide (0 < n), row := {present := true, value := 42#u32, generation := 9#u32, done := true}}
+
+theorem recovered (n : Nat) (after : 0 < n) : Window trial n .a := by
+  constructor
+  intro k lo _ _
+  exact ⟨rfl,decide_eq_true (lt_of_lt_of_le after lo),rfl,rfl,rfl,
+    bounds .init,Or.inl ⟨trivial,trivial⟩,trivial,fun _ _ => (by decide : 0#u64 < 3#u64)⟩
+
+theorem hit3 : ready (trial 3) 3 (some 42#u32) := by
+  apply (ready_iff ..).mpr
+  exact ⟨rfl,rfl,rfl,rfl,rfl,wins (s := {}) (live := fun _ => True) (b := 3#u64)
+    (bounds .init) (Or.inl ⟨trivial,trivial⟩) trivial (fun _ _ => (by decide : 0#u64 < 3#u64))⟩
+
+def four : Script attempts4 7#u32 (some 42#u32) where
+  state n := n
+  trial := trial
+  io n previous := by
+    have le : n ≤ 3 := Nat.le_of_not_gt (fun later => previous 3 later hit3)
+    by_cases hit : n = 3
+    · subst n
+      exact ⟨_,rfl,fun _ => ⟨rfl,fun _ => rfl⟩,fun miss => False.elim (miss hit3)⟩
+    have fail : ¬ready (trial n) n (some 42#u32) := by
+      rw [ready_iff]
+      match n with
+      | 0 => simp [trial,online]
+      | 1 | 2 => simp [trial,online,Retry.target,Retry.next]
+      | _+3 => grind
+    exact ⟨.Pending,by simp [attempts4,show n < 3 by grind],
+      fun h => False.elim (fail h),fun _ => .lost⟩
+
+example : ∃ k, k ≤ 3 ∧ retry.run attempts4 0 7#u32 (some 42#u32) =
+    .ok (view 7#u32 (some 42#u32) (trial k).row,k+1) := by
+  have window (n : Nat) (_ : 0 ≤ n) (won : (awake n).leader) :
+      ∃ leader, Window four.trial n leader :=
+    ⟨.a,recovered n (by simpa [awake] using won)⟩
+  obtain ⟨_,k,_,_,_,_,before,result⟩ := progress four electionSample window
+  exact ⟨k,Nat.le_of_not_gt (fun later => before 3 later hit3),result⟩
+end RetryExamples
+#print axioms Client.Retry.observe
+#print axioms Client.Retry.wrong_key
+#print axioms Client.Retry.no_absent_write
+#print axioms Client.Retry.rotate
+#print axioms Client.Retry.fair
+#print axioms Client.Retry.extracted
+#print axioms Client.Retry.ready_iff
+#print axioms Client.Retry.miss_none
+#print axioms Client.Retry.first
+#print axioms Client.Retry.window_hit
+#print axioms Client.Retry.progress
+#print axioms Client.Retry.minority
+#print axioms Client.Retry.Group.completed
+#print axioms Client.Retry.snoc
+#print axioms Client.Retry.retained_id
+#print axioms Client.Retry.extends_order
+#print axioms Client.Retry.disk_append
+#print axioms Client.Retry.fixed_value
+#print axioms Client.Retry.posted
+#print axioms Client.Retry.already
+#print axioms Client.Retry.duplicate
+#print axioms Client.Retry.replay
+#print axioms Client.Retry.answer_prefix
+#print axioms Client.Retry.logical_order
+#print axioms Client.Retry.logical
+#print axioms Client.Retry.tick_step
+#print axioms Client.Retry.readback
+#print axioms Client.Retry.tagged
+#print axioms Client.Retry.chosen_at_end
+#print axioms Client.Retry.model_answer
+#print axioms Client.Retry.safety
+#print axioms Client.Retry.client_end_to_end

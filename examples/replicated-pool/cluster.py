@@ -330,11 +330,129 @@ def malformed_reply(c, mismatch=False):
     leader = c.leader([0,2])
     assert c.call(leader, "submit", 1, 17) == "OK 1 17 0 false"
 
-for case in ("crossed_reply","malformed_reply","peer_rpc","concurrent","invalid","failover","local","chosen","worker"):
+def retry_process(c, key, value=None):
+    args = [BIN, "retry-get" if value is None else "retry-submit", c.group, str(key)]
+    if value is not None:
+        args.append(str(value))
+    return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def retry_result(p):
+    line, err = p.communicate(timeout=16)
+    assert p.returncode == 0 and line.count("\n") == 1, (p.returncode, line, err)
+    return line.strip()
+
+
+def retry_outage(c):
+    c.start(0)
+    wait(lambda: c.call(0,"status"))
+    pending = [retry_process(c,17,42),retry_process(c,18)]
+    try:
+        time.sleep(1)
+        assert all(p.poll() is None for p in pending), "minority returned a result"
+        c.start(2)
+        assert retry_result(pending[0]) == "STORED 17 42"
+        assert retry_result(pending[1]) == "ABSENT"
+    finally:
+        for p in pending:
+            stop(p)
+    c.kill(0)
+    c.kill(2)
+    p = retry_process(c,17)
+    try:
+        time.sleep(.3)
+        assert p.poll() is None
+        c.start(1)
+        c.start(2)
+        assert retry_result(p) == "OK 17 42 0 false"
+    finally:
+        stop(p)
+
+
+def retry_crash(c, stage):
+    # Force an unanswered submit, then overlap its retries with reads and
+    # competing proposals. Record one interval per logical client process.
+    c.start(0, stage)
+    c.start(1)
+    assert c.leader([0,1]) == 0
+    calls = []
+    def launch(value):
+        started = time.monotonic_ns()
+        calls.append((started,value,retry_process(c,31,value)))
+    def finish(item):
+        started,value,p = item
+        line = retry_result(p)
+        end = time.monotonic_ns()
+        if line == "ABSENT":
+            assert value is None
+            result = None
+        else:
+            fields = line.split()
+            if value is None:
+                assert fields[:2] == ["OK","31"] and fields[3:] == ["0","false"]
+            else:
+                assert fields[:2] == ["STORED","31"] and len(fields)==3
+            result = int(fields[2])
+        return started,end,value,result
+    try:
+        launch(11)
+        assert c.procs[0].wait(timeout=6) == 86
+        for v in [None,22,33,None]:
+            launch(v)
+        time.sleep(.25)
+        assert all(p.poll() is None for _,_,p in calls)
+        c.start(2)
+        history = [finish(item) for item in calls]
+        c.kill(1)
+        c.start(0)
+        launch(None)
+        last = finish(calls[-1])
+        history.append(last)
+        assert legal(history,None,last[3]), history
+        if stage=="chosen":
+            assert last[3]==11
+        assert not legal(history+[(last[1]+1,last[1]+2,None,None)],None,last[3])
+    finally:
+        for _,_,p in calls:
+            stop(p)
+
+
+def retry_bad_peer(c):
+    # A clean EOF alone cannot authenticate a response for a different key.
+    import struct
+    host,port=c.addr[0].split(":")
+    with socket.socket() as server:
+        server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        server.bind((host,int(port)))
+        server.listen()
+        server.settimeout(4)
+        p=retry_process(c,31,77)
+        try:
+            for bad in [b"",b"OK 31 77",b"ABSENT\n",b"OK 32 77 0 false\n",
+                        b"OK 31 77 0 false\nEXTRA\n",b"NO_QUORUM\n",b"x"*257]:
+                conn,_=server.accept()
+                with conn:
+                    conn.settimeout(3)
+                    with conn.makefile("rb") as f:
+                        assert f.read()==struct.pack(">BII",11,31,77)
+                    conn.sendall(bad)
+            assert p.poll() is None
+            server.close()
+            c.start(1)
+            c.start(2)
+            assert retry_result(p)=="STORED 31 77"
+        finally:
+            stop(p)
+
+
+for case in ("retry_outage","retry_local","retry_chosen","retry_bad_peer","crossed_reply","malformed_reply","peer_rpc","concurrent","invalid","failover","local","chosen","worker"):
     with tempfile.TemporaryDirectory() as root:
         c=Cluster(root,case=="worker")
         try:
-            if case=="crossed_reply": malformed_reply(c, True)
+            if case=="retry_outage": retry_outage(c)
+            elif case=="retry_bad_peer": retry_bad_peer(c)
+            elif case in ("retry_local","retry_chosen"): retry_crash(c,case[6:])
+            elif case=="crossed_reply": malformed_reply(c, True)
             elif case=="malformed_reply": malformed_reply(c)
             elif case=="peer_rpc": peer_rpc(c)
             elif case=="concurrent": concurrent(c)

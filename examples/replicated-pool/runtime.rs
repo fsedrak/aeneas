@@ -396,3 +396,75 @@ mod io_cases {
         }
     }
 }
+
+mod retry_cases {
+    use super::retry::{self, Exchange, Output, Reply};
+    struct Script {
+        attempts: usize,
+        losses: usize,
+        leader: u8,
+        cmd: Option<u32>,
+    }
+    impl Exchange for Script {
+        fn attempt(&mut self, peer: u8, key: u32, submit: Option<u32>) -> Reply {
+            assert_eq!(key, 37);
+            assert_eq!(submit, self.cmd);
+            assert_eq!(peer as usize, self.attempts % 3);
+            assert!(self.attempts < self.losses + 3);
+            self.attempts += 1;
+            if self.attempts <= self.losses || peer != self.leader {
+                match self.attempts % 3 {
+                    0 => Reply::Found(38, 999, 0, true),
+                    1 if submit.is_some() => Reply::Absent,
+                    _ => Reply::Pending,
+                }
+            } else {
+                Reply::Found(key, 81, 7, true)
+            }
+        }
+    }
+    #[test]
+    fn all_leaders_after_loss() {
+        for losses in 0..=128 {
+            for leader in 0..=2 {
+                for cmd in [None, Some(99)] {
+                    let mut script = Script {
+                        attempts: 0,
+                        losses,
+                        leader,
+                        cmd,
+                    };
+                    match (cmd, retry::run(&mut script, 37, cmd)) {
+                        (None, Output::Row(37, 81, 7, true))
+                        | (Some(99), Output::Stored(37, 81)) => (),
+                        _ => panic!("lost winning value or exposed stale metadata"),
+                    }
+                    assert!(script.attempts > losses && script.attempts <= losses + 3);
+                }
+            }
+        }
+    }
+    #[test]
+    fn reject_crossed_or_incomplete() {
+        for cmd in [None, Some(0), Some(u32::MAX)] {
+            assert!(retry::observe(0, cmd, Reply::Pending).is_none());
+            assert!(retry::observe(0, cmd, Reply::Found(1, 0, 0, false)).is_none());
+            assert_eq!(
+                retry::observe(0, cmd, Reply::Absent).is_some(),
+                cmd.is_none()
+            );
+        }
+        assert!(matches!(
+            retry::observe(0, None, Reply::Absent),
+            Some(Output::Absent)
+        ));
+        for token in [0, 1, u32::MAX] {
+            for done in [true, false] {
+                assert!(matches!(
+                    retry::observe(0, Some(0), Reply::Found(0, 1, token, done)),
+                    Some(Output::Stored(0, 1))
+                ));
+            }
+        }
+    }
+}

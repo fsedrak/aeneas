@@ -58,6 +58,31 @@ the leader has just recovered a previously unacknowledged command.
 Omit the worker list for storage-only runs or pass comma-separated
 worker addresses and a positive lease duration in milliseconds.
 
+### Keep a client call pending across failover
+
+Pass the ordered group to the retrying commands. The one-shot commands above
+still take a single address.
+
+```sh
+"$node" retry-submit "$group" 7 42
+"$node" retry-get "$group" 7
+```
+
+The first command prints `STORED 7 42` if 42 won. If an earlier submission
+won with 13, it prints `STORED 7 13`. The second prints `ABSENT` or
+`OK 7 value generation done`. A submission can take effect before the
+client loses its reply. A worker can then advance the generation before
+the next attempt. The retrying submission therefore reports only the
+immutable key and winning value. Use a read for current worker state.
+
+Each attempt opens a separate connection and keeps the original command.
+The client cycles through the three addresses and pauses 60 ms once per
+cycle. It continues until a valid reply arrives or the process is stopped.
+A timeout, disconnect, malformed reply, wrong key or `NO_QUORUM` leaves
+the operation pending. An absent row only completes a read. Stopping
+the client cannot roll back a vote. After client process loss, resubmit
+the same ID and value. The client has no persistent local retry queue.
+
 ## Protocol and proof
 
 [The candidate loop](node.rs) runs a Paxos-style round for every election,
@@ -131,6 +156,53 @@ prepare quorum forces increasing ballots between non-overlapping calls.
 `erasure` relates the tagged execution to the physical command log.
 Transport errors and timeouts are indeterminate outcomes, modeled as pending
 calls. Diagnostic `status` is excluded.
+
+### Retried logical calls and progress
+
+[retry.rs](retry.rs) is the client loop used by both retrying commands.
+Aeneas generates [Retry](../../backends/lean/Aeneas/Concurrent/Retry.lean)
+from that source. [RetryProof](../../backends/lean/Aeneas/Concurrent/RetryProof.lean)
+checks the observed result, original key and value, rotation, and the
+first successful return after a finite prefix of failed exchanges.
+`minority` rules out a successful round with fewer than two live voters.
+
+[ClientRefinement](../../backends/lean/Aeneas/Concurrent/ClientRefinement.lean)
+derives the timed schedule from durable events, invocation times, delayed
+vote receipts, the client gate and the earlier `IOAccepted` replay witness.
+A dropped message, timeout, crash or restart leaves durable history intact.
+If a vote survived before a crash, its event precedes the lost reply.
+Lost replies can therefore leave chosen operations in the history.
+
+`safety` proves linearizability of the attempts and of the logical calls
+represented by those attempts. Each client process invocation gets its
+own logical ID in the proof. Different submissions for the same key stay
+distinct. `compact` retains the first serialized submission per invocation,
+drops unanswered reads and keeps the successful read. Replaying the
+compacted sequence gives the same disk. Each completed response agrees
+with the sequential model and operations that do not overlap keep their
+real-time order. A retry can consume another log slot. The proof concerns
+observable state and does not bound physical executions or worker effects.
+
+`progress` combines eventual election with a stable service window.
+After the election sample the rotating client reaches the available
+leader in at most three attempts, counting that sample as the first.
+The model indexes polls and client opportunities together. This is an
+attempt bound, with no wall-clock deadline. The leader must have a fresh
+ballot, enough log space, a responsive durable majority including the
+candidate and a working request and response path when contacted.
+The client must keep running, and each failed attempt must return.
+An indefinite partition, repeated crashes, a stalled peer, exhausted
+ballots or a full log can prevent completion. Safety needs no recovery
+deadline.
+
+`client_end_to_end` links the extracted retry result to its completed
+ballot, the real-time logical history and the corresponding worker-pool
+disk. The execution contract supplies accurate voter identity and timing,
+the actual RPC and persisted snapshot evidence, and faithful recording of
+the first delivered response. The Rust CLI's text parsing and address
+selection are tested at the process boundary. Lean takes typed exchange
+outcomes as inputs. Diagnostic status and eventual execution of external
+worker effects are outside this client theorem.
 
 ### Byte codecs and RPCs
 
@@ -272,7 +344,13 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs Rust tests and nine local process scenarios.
+toolchains. `--runtime-only` runs 18 Rust tests and 13 local process scenarios.
+Four retry scenarios cover minority and total outages, competing calls
+across crashes before and after quorum choice, and malformed peer replies.
+The history checker uses one invocation interval per retrying process.
+A scripted exchange checks all three leader locations, reads and writes
+after 0 through 128 failures. Nine client mutations check peer rotation,
+request identity, result fields, rejection paths and premature exit.
 They cover mismatched echoes, a withheld EOF, a multi-read log, malformed
 replies, stale ballots, restart and failover. Rust tests vary both split points
 of small frames and exercise truncation, trailing bytes and byte corruption. The Rust tests also exit at four storage cut points. These

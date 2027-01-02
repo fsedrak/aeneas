@@ -3,7 +3,7 @@
 use crate::durable::{self, Record};
 use crate::port::{receive, transmit};
 use crate::storage::{read_terms, Store, ENTRY, MAX};
-use crate::{adapters, framing, wire};
+use crate::{adapters, framing, retry, wire};
 use crate::{prefer, quorum, vote};
 use std::{
     collections::BTreeMap,
@@ -411,9 +411,65 @@ fn group(s: &str) -> Peers {
     assert!(p.iter().all(|a| a.port() != 0 && !a.ip().is_unspecified()));
     p
 }
+fn client_rpc(addr: SocketAddr, packet: &[u8]) -> io::Result<String> {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    timeout(&s, Duration::from_secs(5))?;
+    transmit(&mut s, packet)?;
+    let out = String::from_utf8(receive(&mut s, 256)?).map_err(|_| invalid())?;
+    if !out.ends_with('\n') || out.lines().count() != 1 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(out)
+}
+
+struct Routes(Peers);
+impl retry::Exchange for Routes {
+    fn attempt(&mut self, peer: u8, key: u32, submit: Option<u32>) -> retry::Reply {
+        if peer == 2 {
+            thread::sleep(Duration::from_millis(60));
+        }
+        let op = if submit.is_some() { SUBMIT } else { GET };
+        let bytes = wire::client(op, key, submit.unwrap_or(0));
+        let Ok(out) = client_rpc(self.0[peer as usize], &bytes) else {
+            return retry::Reply::Pending;
+        };
+        if out == "ABSENT\n" {
+            return retry::Reply::Absent;
+        }
+        let mut fields = out.trim_end_matches('\n').split(' ');
+        if let (Some("OK"), Some(i), Some(v), Some(t), Some(done), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) {
+            if let (Ok(id), Ok(val), Ok(token), Ok(flag)) =
+                (i.parse(), v.parse(), t.parse(), done.parse())
+            {
+                return retry::Reply::Found(id, val, token, flag);
+            }
+        }
+        retry::Reply::Pending
+    }
+}
+
 pub fn start() -> io::Result<()> {
     let a: Vec<_> = env::args().collect();
     match a.get(1).map(String::as_str) {
+        Some("retry-get" | "retry-submit") => {
+            let write = a[1] == "retry-submit";
+            assert_eq!(a.len(), if write { 5 } else { 4 });
+            let key = a[3].parse().unwrap();
+            let value = write.then(|| a[4].parse().unwrap());
+            match retry::run(&mut Routes(group(&a[2])), key, value) {
+                retry::Output::Stored(id, v) => println!("STORED {id} {v}"),
+                retry::Output::Absent => println!("ABSENT"),
+                retry::Output::Row(id, v, t, d) => println!("OK {id} {v} {t} {d}"),
+            }
+            Ok(())
+        }
         Some("status" | "get" | "submit") => {
             let op = match a[1].as_str() {
                 "get" => GET,
@@ -428,15 +484,8 @@ pub fn start() -> io::Result<()> {
                     _ => 3,
                 }
             );
-            let mut s = TcpStream::connect_timeout(&a[2].parse().unwrap(), Duration::from_secs(2))?;
-            timeout(&s, Duration::from_secs(5))?;
             let arg = |i: usize| a.get(i).map(|x| x.parse::<u32>().unwrap()).unwrap_or(0);
-            let b = wire::client(op, arg(3), arg(4));
-            transmit(&mut s, &b)?;
-            let out = String::from_utf8(receive(&mut s, 256)?).map_err(|_| invalid())?;
-            if !out.ends_with('\n') || out.lines().count() != 1 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
+            let out = client_rpc(a[2].parse().unwrap(), &wire::client(op, arg(3), arg(4)))?;
             print!("{out}");
             if out.starts_with("NO_QUORUM") {
                 std::process::exit(3);

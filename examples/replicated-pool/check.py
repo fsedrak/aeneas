@@ -10,7 +10,7 @@ from pool_fixture import BIN, LEAN, MOD, run
 from llbc_fixture import renumber
 
 SRC = (HERE/"replica.rs").read_text()
-MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof"]
+MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement"]
 
 
 def change(old, new):
@@ -19,6 +19,7 @@ def change(old, new):
     return SRC.replace(old,new)
 
 
+RETRY = (HERE/"retry.rs").read_text()
 PORT = (HERE/"port.rs").read_text()
 ADAPTERS = (HERE/"adapters.rs").read_text()
 NODE = (HERE/"node.rs").read_text()
@@ -32,6 +33,7 @@ def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=POR
     dest = path/MOD
     dest.mkdir(parents=True)
     (path/"replica.rs").write_text(src)
+    (path/"retry.rs").write_text(RETRY)
     (path/"port.rs").write_text(port)
     (path/"adapters.rs").write_text(ADAPTERS)
     (path/"node.rs").write_text(driver)
@@ -61,6 +63,7 @@ def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=POR
         codec(path, WIRE, True)
         codec(path, FRAME, True, "framing")
         codec(path, ADAPTERS, True, "adapters")
+        codec(path, RETRY, True, "retry")
     if mode == "same":
         run(path,"diff","-u",LEAN/MOD/"ReplicaCore.lean",dest/"ReplicaCore.lean")
     print("Extracted",name)
@@ -88,6 +91,8 @@ def verify(path, fail=None):
         modules = ["Framing","StreamProof"]
     if fail and fail[0] == "AdapterProof" and not (path/MOD/"ReplicaProgram.lean").exists():
         modules = ["Adapters","AdapterProof"]
+    if fail and fail[0] == "RetryProof":
+        modules = ["Retry","RetryProof"]
     lib = LEAN/".lake/build/lib/lean"
     for pattern in ("Aeneas.*","Aeneas/*","Aeneas/Concurrent/*"):
         for item in lib.glob(pattern):
@@ -97,7 +102,7 @@ def verify(path, fail=None):
     env = dict(os.environ,LEAN_PATH=str(path)+os.pathsep+os.environ["LEAN_PATH"])
     for name in modules:
         file = MOD/(name+".lean")
-        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing","Adapters"):
+        if name not in ("ReplicaProgram","ReplicaCore","Wire","Framing","Adapters","Retry"):
             (path/file).write_bytes((LEAN/file).read_bytes())
         run(path,"lean","-DwarningAsError=true","-o",file.with_suffix(".olean"),file,
             env=env,error=fail[1] if fail and fail[0]==name else None)
@@ -127,7 +132,25 @@ def check_ports(base):
         extract(base,name,SRC,"reject",storage=STORAGE.replace(a,b),port=PORT.replace(a,b))
 
 
+def check_retry(base):
+    for name,a,b in [
+        ("wrong_id","id != key","id == key"),
+        ("false_absence","if submit.is_none()","if submit.is_some()"),
+        ("discard_winner","Stored(id, v)","Stored(id, 0)"),
+        ("false_done","Row(id, v, generation, done)","Row(id, v, generation, true)"),
+        ("skip_peer","1 => 2","1 => 0"),
+        ("stuck_peer","peer = rotate(peer);","peer = 0;"),
+        ("new_key","attempt(peer, key, submit)","attempt(peer, 0, submit)"),
+        ("lost_value","attempt(peer, key, submit)","attempt(peer, key, None)"),
+        ("early_exit","peer = rotate(peer);","return Output::Absent;"),
+    ]:
+        assert RETRY.count(a)==1, name
+        codec(base/name,RETRY.replace(a,b),crate="retry")
+        verify(base/name,("RetryProof","error:"))
+
+
 def check(base):
+    check_retry(base)
     check_ports(base)
     extract(base,"original",SRC)
     extract(base,"renumber",SRC)
