@@ -294,7 +294,7 @@ def peer_rpc(c):
 
 
 def peer_race(c):
-    """Two live callbacks compete for the same ballot on one voter."""
+    """Eight live callbacks compete for the same ballot on one voter."""
     import struct
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -322,12 +322,12 @@ def peer_race(c):
     # Reserve ballots well above this isolated voter's election attempts.
     ballot=3000000
     assert rpc(1,ballot)==(1,ballot,0,b"")
-    logs=[struct.pack(">IBIIQQ",7,0,v,0,0,0) for v in (42,99)]
-    gate=Barrier(2)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    logs=[struct.pack(">IBIIQQ",7,0,v,0,0,0) for v in range(42,50)]
+    gate=Barrier(len(logs))
+    with ThreadPoolExecutor(max_workers=len(logs)) as pool:
         pending=[pool.submit(rpc,2,ballot,log,gate) for log in logs]
         answers=[f.result() for f in pending]
-    assert sorted(answers)==[(0,ballot,ballot,b""),(1,ballot,ballot,b"")],answers
+    assert sorted(answers)==[(0,ballot,ballot,b"")]*(len(logs)-1)+[(1,ballot,ballot,b"")],answers
     winner=logs[answers.index((1,ballot,ballot,b""))]
     c.kill(0)
     c.start(0)

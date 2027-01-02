@@ -394,11 +394,44 @@ the clock and a socket. The compiler checks primitive call targets and
 tracks the terms and log passed to storage through copies and reborrows.
 OS synchronization, scheduling, physical durability, time, allocation and
 the behavior of the Rust standard library remain external. Crash cuts are
-covered separately by the storage model. No interleaving or wall-clock
-progress theorem follows from a single callback. The listener assumes
+covered separately by the storage model. The listener assumes
 finite I/O traces and successful thread creation. Per-operation timeouts
 allow a slow sender to keep a handler busy. There is no listener timeout
 or worker admission limit.
+
+### Concurrent peer callbacks
+
+[PeerInterleaving](../../backends/lean/Aeneas/Concurrent/PeerInterleaving.lean)
+checks arbitrary finite schedules of admitted peer calls sharing one voter.
+Each invocation has a fresh ID and private socket. For example, a prepare
+can snapshot log A, unlock and write a single byte. Another thread can then
+accept log B and finish its reply. The prepare still returns A, and failure
+of its remaining writes leaves B installed.
+
+* `recorded` runs the extracted Rust `respond` with a recording device. It
+  proves a single lock/unlock pair enclosing the expected effects, including
+  on refusal. `responds` proves the result with the stateful storage device.
+  `callback` connects both to the complete extracted peer exchange.
+* `Step` schedules arrivals, acquisitions, individual effects, releases
+  and reply completions. `any_waiter` constructs a critical section for
+  any contender. `delayed_reply` permits an older reply to finish while
+  another thread owns the guard. Private writes are grouped by connection
+  and observed at completion. The socket model supplies partial writes,
+  interruptions, failure and shutdown. Decode and admission failures are
+  omitted as unchanged-state steps using `ignored` and `blocked`.
+* `arbitrary_prefix` orders the votes at mutex acquisition. While a thread
+  is paused inside the guard, the projected voter includes its remaining
+  effects. `end_to_end` proves that whenever the guard is free the actual
+  voter equals serial replay, each completion agrees with the extracted
+  callback at its own acquisition state and at most one accept wins per
+  ballot. `winner` tracks the winning bytes until superseded. `recovery`
+  connects a still-current serialized proposal to worker replay given
+  protocol reachability and quorum evidence.
+
+This is a safety proof at the device boundary. It assumes mutex exclusion,
+private sockets, successful persistence and no other writers to this voter
+during the history. It does not cover crashes within a guard, concurrent
+local coordinator updates, OS scheduling, fairness or eventual completion.
 
 ### Byte codecs and RPCs
 
@@ -540,12 +573,17 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs 43 Rust tests and 17 local process scenarios.
+toolchains. `--runtime-only` runs 45 Rust tests and 17 local process scenarios.
 Peer tests use the real store with scripted writes and shutdown. They
 check malformed packets and tags, prepare, accept, stale and duplicate
 ballots, heartbeats, every split of a heartbeat reply, and restart after
-lost acknowledgments. A loopback race submits different logs at the same
-ballot and checks the winning log after restart. The peer suite changes
+lost acknowledgments. A 16-thread mixed race records acquisition order
+and checks every reply, contact and recovered log against serial replay.
+A barrier forces an old snapshot to finish or fail after a newer vote.
+Eight loopback clients compete at one ballot and check the winner after
+restart. Two Rust mutations split the guard or duplicate the snapshot.
+Six Lean mutations test lock theft, premature replies, rollback, skipped
+effects, incorrect snapshots and missing contact refreshes. The peer suite changes
 16 callback behaviors and eight native bindings or storage operands.
 It also checks that skipping the RPC or replying before voting fails.
 Server tests enumerate all 256 eight-attempt accept/error sequences and all

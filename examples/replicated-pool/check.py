@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -12,7 +13,7 @@ from pool_fixture import BIN, LEAN, MOD, run
 from llbc_fixture import renumber
 
 SRC = (HERE/"replica.rs").read_text()
-MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof", "Bindings", "SinkProof", "BridgeProof", "SocketProof", "TcpProof", "Ingress", "IngressProof", "Callback", "PeerProof"]
+MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof", "Bindings", "SinkProof", "BridgeProof", "SocketProof", "TcpProof", "Ingress", "IngressProof", "Callback", "PeerProof", "PeerInterleaving"]
 
 
 def change(old, new):
@@ -275,6 +276,8 @@ def verify(path, fail=None):
         modules = ["Ingress","IngressProof"]
     if fail and fail[0] == "PeerProof":
         modules = ["Callback","PeerProof"]
+    if fail and fail[0] == "PeerInterleaving":
+        modules = ["Callback","PeerProof","PeerInterleaving"]
     lib = LEAN/".lake/build/lib/lean"
     for pattern in ("Aeneas.*","Aeneas/*","Aeneas/Concurrent/*"):
         for item in lib.glob(pattern):
@@ -312,6 +315,47 @@ def check_ports(base):
     ]:
         assert STORAGE.count(a)+PORT.count(a)==1, name
         extract(base,name,SRC,"reject",storage=STORAGE.replace(a,b),port=PORT.replace(a,b))
+
+
+def check_guard_trace(base):
+    # These preserve the sequential output but change the shared effects.
+    for name,a,b in [
+        ("split_guard","let (change, prepare, pong)",
+         "d.unlock(); let _ = d.lock_terms(); let (change, prepare, pong)"),
+        ("duplicate_snapshot","d.snapshot()","let _ = d.snapshot(); d.snapshot()"),
+    ]:
+        assert PEER.count(a)==1,name
+        callback(base/name,PEER.replace(a,b))
+        verify(base/name,("PeerInterleaving","error:"))
+
+
+def check_interleaving(base):
+    # Require failure in a specific proof, not a stale import or parser error.
+    src=(LEAN/MOD/"PeerInterleaving.lean").read_text()
+    for name,a,b,proof in [
+        ("steal_lock","(free : p.owner = none)","(free : True)","no_double_lock"),
+        ("early_send","(released : canSend p i)","(released : True)","no_send_under_guard"),
+        ("rollback_reply","{p with slots := Function.update p.slots i .finished}",
+         "{p with live := w, slots := Function.update p.slots i .finished}","refine_step"),
+        ("skip_action","live := applyAction p.live a","live := p.live","refine_step"),
+        ("wrong_snapshot","(xs.foldl applyAction v).log","alloc.vec.Vec.new U8","recorded"),
+        ("lose_refresh","| .touch => {v with contacts := v.contacts+1}","| .touch => v","recorded"),
+    ]:
+        assert src.split("theorem any_waiter")[0].count(a)==1,name
+        mutant=src.replace(a,b,1)
+        path=base/(name+".lean")
+        path.write_text(mutant)
+        start=mutant.index("theorem "+proof+" ")
+        stop=mutant.find("\ntheorem ",start)
+        # Match the diagnostic to a line in the target proof.
+        result=subprocess.run(["lean","-DwarningAsError=true",path.name],cwd=base,
+                              capture_output=True,text=True,timeout=120)
+        lines=range(mutant.count("\n",0,start)+1,mutant.count("\n",0,stop)+2)
+        if not result.returncode or not any(
+            re.search(rf"{name}\.lean:{i}:\d+: error:",result.stdout) for i in lines
+        ):
+            raise RuntimeError(f"{name}: expected failure in {proof}\n{result.stdout[:1000]}")
+        print("Proof rejected",name)
 
 
 def check_peer(base):
@@ -500,6 +544,8 @@ def check_retry(base):
 
 
 def check(base):
+    check_guard_trace(base)
+    check_interleaving(base)
     check_peer(base)
     check_peer_bindings(base)
     check_listener(base)

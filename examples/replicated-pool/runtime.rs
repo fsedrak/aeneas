@@ -1494,3 +1494,235 @@ mod peer_tests {
         }
     }
 }
+
+mod concurrent_peer_tests {
+    use super::*;
+    use adapters::{Count, Input};
+    use server::Connection;
+    use std::sync::{Barrier, Mutex, MutexGuard};
+    use std::thread;
+
+    struct Shared {
+        disk: Store,
+        order: Vec<usize>,
+        contacts: Vec<usize>,
+    }
+    struct Handler<'a> {
+        id: usize,
+        shared: &'a Mutex<Shared>,
+        guard: Option<MutexGuard<'a, Shared>>,
+        output: Vec<u8>,
+        pause: Option<&'a Barrier>,
+        fail: bool,
+    }
+    impl adapters::Source for Handler<'_> {
+        fn get(&mut self) -> Input {
+            unreachable!()
+        }
+    }
+    impl adapters::Sink for Handler<'_> {
+        fn put(&mut self, bytes: &[u8]) -> Count {
+            assert!(self.guard.is_none());
+            if self.output.is_empty() {
+                self.output.push(bytes[0]);
+                return Count::Wrote(1);
+            }
+            if let Some(gate) = self.pause.take() {
+                gate.wait();
+                gate.wait();
+                return Count::Interrupted;
+            }
+            if self.fail {
+                return Count::Failed;
+            }
+            thread::yield_now();
+            let n = bytes.len().min(7);
+            self.output.extend_from_slice(&bytes[..n]);
+            Count::Wrote(n)
+        }
+    }
+    impl adapters::Socket for Handler<'_> {
+        fn close_write(&mut self) -> bool {
+            assert!(self.guard.is_none());
+            true
+        }
+    }
+    impl peer::Device for Handler<'_> {
+        fn read_timeout(&mut self, _: u64) -> bool {
+            unreachable!()
+        }
+        fn write_timeout(&mut self, _: u64) -> bool {
+            unreachable!()
+        }
+        fn nodelay(&mut self, _: bool) -> bool {
+            unreachable!()
+        }
+        fn client(&mut self, _: u8, _: u32, _: u32) -> bool {
+            unreachable!()
+        }
+        fn lock_terms(&mut self) -> (u64, u64) {
+            assert!(self.guard.is_none());
+            let mut g = self.shared.lock().unwrap();
+            g.order.push(self.id);
+            let terms = read_terms(&g.disk);
+            self.guard = Some(g);
+            thread::yield_now();
+            terms
+        }
+        fn persist(&mut self, h: u64, l: u64, log: &[u8]) {
+            save(&mut self.guard.as_mut().unwrap().disk, h, l, log);
+            thread::yield_now();
+        }
+        fn contact(&mut self) {
+            self.guard.as_mut().unwrap().contacts.push(self.id);
+        }
+        fn snapshot(&mut self) -> Vec<u8> {
+            thread::yield_now();
+            self.guard.as_ref().unwrap().disk.log().to_vec()
+        }
+        fn unlock(&mut self) {
+            drop(self.guard.take().unwrap());
+        }
+    }
+    type Request = (u8, u64, Vec<u8>);
+    fn invoke(
+        shared: &Mutex<Shared>,
+        id: usize,
+        q: &Request,
+        pause: Option<&Barrier>,
+        fail: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let h = wire::request(q.0, q.1);
+        let n = wire::length(q.2.len() as u32);
+        let req = framing::encode_request(&h, b"group", &n, &q.2);
+        let mut handler = peer::Session(Handler {
+            id,
+            shared,
+            guard: None,
+            output: vec![],
+            pause,
+            fail,
+        });
+        assert_eq!(handler.peer(&req, &h, &n, &q.2), !fail);
+        assert!(handler.0.guard.is_none());
+        (req, handler.0.output)
+    }
+    fn shared(root: &std::path::Path) -> Mutex<Shared> {
+        Mutex::new(Shared {
+            disk: Store::open(root.into(), vec![3]),
+            order: vec![],
+            contacts: vec![],
+        })
+    }
+    fn log(id: u8) -> Vec<u8> {
+        let mut data = vec![0; 29];
+        data[3] = id;
+        data
+    }
+    #[test]
+    fn mixed_callbacks_match_lock_order() {
+        let root = dir("mixed-peer");
+        let state = shared(&root);
+        let mut calls = vec![(1, 7, vec![]), (2, 7, log(1))];
+        for b in [7, 8, 9, 10] {
+            calls.extend([
+                (1, b, vec![]),
+                (2, b, log(b as u8)),
+                (2, b, log(b as u8 + 10)),
+                (3, b, vec![]),
+            ]);
+        }
+        let mut replies = vec![
+            invoke(&state, 0, &calls[0], None, false),
+            invoke(&state, 1, &calls[1], None, false),
+        ];
+        let gate = Barrier::new(calls.len() - 2);
+        thread::scope(|scope| {
+            let jobs: Vec<_> = (2..calls.len())
+                .map(|i| {
+                    let (state, calls, gate) = (&state, &calls, &gate);
+                    scope.spawn(move || {
+                        gate.wait();
+                        invoke(state, i, &calls[i], None, false)
+                    })
+                })
+                .collect();
+            for job in jobs {
+                replies.push(job.join().unwrap());
+            }
+        });
+        let g = state.into_inner().unwrap();
+        let mut ids = g.order.clone();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..calls.len()).collect::<Vec<_>>());
+        let (mut high, mut last, mut installed) = (0, 0, vec![]);
+        let mut contacts = vec![];
+        for &id in &g.order {
+            let (op, b, body) = &calls[id];
+            let yes = match op {
+                1 => *b > high,
+                2 => *b == high && last < *b,
+                3 => *b != 0 && *b == high && *b == last,
+                _ => unreachable!(),
+            };
+            if yes {
+                contacts.push(id);
+                if *op == 1 {
+                    high = *b;
+                }
+                if *op == 2 {
+                    last = *b;
+                    installed = body.clone();
+                }
+            }
+            let payload = if yes && *op == 1 {
+                installed.as_slice()
+            } else {
+                &[]
+            };
+            let (req, bytes) = &replies[id];
+            assert_eq!(
+                *bytes,
+                framing::encode_reply(
+                    req,
+                    &wire::response(yes as u8, high, last, payload.len() as u32),
+                    payload
+                )
+            );
+        }
+        assert_eq!(g.contacts, contacts);
+        assert_eq!(read_terms(&g.disk), (high, last));
+        assert_eq!(g.disk.log(), installed);
+        drop(g);
+        let reopened = Store::open(root, vec![3]);
+        assert_eq!(read_terms(&reopened), (high, last));
+        assert_eq!(reopened.log(), installed);
+    }
+
+    #[test]
+    fn delayed_snapshot_and_failed_old_reply() {
+        for fail in [false, true] {
+            let state = shared(&dir(&format!("delayed-peer-{fail}")));
+            invoke(&state, 0, &(1, 1, vec![]), None, false);
+            invoke(&state, 1, &(2, 1, log(1)), None, false);
+            let gate = Barrier::new(2);
+            thread::scope(|scope| {
+                let first = scope.spawn(|| invoke(&state, 2, &(1, 2, vec![]), Some(&gate), fail));
+                gate.wait();
+                invoke(&state, 3, &(2, 2, log(2)), None, false);
+                let (req, bytes) = invoke(&state, 4, &(2, 2, log(3)), None, false);
+                gate.wait();
+                assert_eq!(
+                    bytes,
+                    framing::encode_reply(&req, &wire::response(0, 2, 2, 0), &[])
+                );
+                let (req, bytes) = first.join().unwrap();
+                let expected = framing::encode_reply(&req, &wire::response(1, 2, 1, 29), &log(1));
+                assert_eq!(bytes, if fail { &expected[..1] } else { &expected[..] });
+            });
+            let g = state.into_inner().unwrap();
+            assert_eq!(g.disk.log(), log(2));
+            assert_eq!(g.contacts, [0, 1, 2, 3]);
+        }
+    }
+}

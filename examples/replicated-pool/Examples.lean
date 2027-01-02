@@ -1,3 +1,4 @@
+import Aeneas.Concurrent.PeerInterleaving
 import Aeneas.Concurrent.PeerProof
 import Aeneas.Concurrent.IngressProof
 import Aeneas.Concurrent.TcpProof
@@ -645,3 +646,23 @@ example : Client.CLI.Concrete.TCP.waits 1000 = 19980 := by
 #print axioms Peer.native_end_to_end
 #print axioms Peer.writes
 #print axioms Peer.reply_io
+
+#print axioms Peer.Interleaving.recorded
+#print axioms Peer.Interleaving.responds
+#print axioms Peer.Interleaving.callback
+#print axioms Peer.Interleaving.preserves
+#print axioms Peer.Interleaving.refine_step
+#print axioms Peer.Interleaving.arbitrary_prefix
+#print axioms Peer.Interleaving.replay_serial
+#print axioms Peer.Interleaving.consumes
+#print axioms Peer.Interleaving.at_most_one
+#print axioms Peer.Interleaving.end_to_end
+#print axioms Peer.Interleaving.no_double_lock
+#print axioms Peer.Interleaving.no_early_release
+#print axioms Peer.Interleaving.no_send_under_guard
+#print axioms Peer.Interleaving.no_duplicate_finish
+#print axioms Peer.Interleaving.survives
+#print axioms Peer.Interleaving.winner
+#print axioms Peer.Interleaving.recovery
+#print axioms Peer.Interleaving.any_waiter
+#print axioms Peer.Interleaving.delayed_reply
