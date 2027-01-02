@@ -101,28 +101,35 @@ let is_tuple (c : crate) id =
       true
   | _ -> false
 
-let core ?(name = "batch_route") ?(fn = "route") (c : crate) (f : fun_decl) =
+let core ?(additional = []) ?(name = "batch_route") ?(fn = "route") (c : crate)
+    (f : fun_decl) =
   let keep =
     Charon.GAstUtils.TypeDecls.values c.type_decls
     |> List.filter (fun (t : type_decl) ->
            is_tuple c t.def_id || type_path c t.def_id = "core::option::Option")
   in
   let id s = PeIdent (s, Disambiguator.zero) in
-  let f =
-    { f with item_meta = { f.item_meta with name = [ id name; id fn ] } }
+  let pure =
+    List.map
+      (fun (fn, (f : fun_decl)) ->
+        { f with item_meta = { f.item_meta with name = [ id name; id fn ] } })
+      ((fn, f) :: additional)
   in
   {
     c with
     name;
     entry_point = None;
-    fun_decls = FunDeclId.Map.of_list [ (f.def_id, Ok f) ];
+    fun_decls =
+      FunDeclId.Map.of_list
+        (List.map (fun (f : fun_decl) -> (f.def_id, Ok f)) pure);
     type_decls =
       TypeDeclId.Map.of_list
         (List.map (fun (t : type_decl) -> (t.def_id, Ok t)) keep);
     declarations =
       Some
         (List.map (fun (t : type_decl) -> TypeGroup (NonRecGroup t.def_id)) keep
-        @ [ FunGroup (NonRecGroup f.def_id) ]);
+        @ List.map (fun (f : fun_decl) -> FunGroup (NonRecGroup f.def_id)) pure
+        );
     assoc_item_names = TraitDeclId.Map.of_list [];
     global_decls = GlobalDeclId.Map.of_list [];
     trait_impls = TraitImplId.Map.of_list [];

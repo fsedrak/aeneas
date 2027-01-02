@@ -1,5 +1,7 @@
 # Supervised worker recovery
 
+For coordinator restarts and cross-process leases see the [durable UDP pool](../durable-pool).
+
 [recovery.rs](recovery.rs) extends the [blocking pool](../stream-pool)
 with duplicate suppression and bounded recovery from a child thread panic.
 The producer admits the first submission for each ID, in input order.

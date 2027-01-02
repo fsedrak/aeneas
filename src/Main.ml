@@ -73,10 +73,14 @@ let () =
   let set_max_heartbeats = ref false in
   let set_max_recdepth = ref false in
 
+  let distributed = ref false in
   let pool = ref false in
   let concurrent = ref "" in
   let spec_ls =
     [
+      ( "-distributed",
+        Arg.Set distributed,
+        " Extract a durable message handler to Lean" );
       ("-concurrent-pool", Arg.Set pool, " Extract a bounded pool to Lean");
       ( "-concurrent",
         Arg.Set_string concurrent,
@@ -759,16 +763,19 @@ let () =
         ());
 
       let m, pool_output =
-        if !pool then (
+        if !pool || !distributed then (
           if
-            !opt_backend <> Some Lean || !concurrent <> "" || !borrow_check
-            || !split_files || !subdir <> None
+            (!pool && !distributed) || !opt_backend <> Some Lean
+            || !concurrent <> "" || !borrow_check || !split_files
+            || !subdir <> None
           then
             fail_with_error_no_doc
-              "Use -concurrent-pool with a single Lean backend";
+              "Use one of -concurrent-pool or -distributed with a single Lean \
+               backend";
           try
             let projected, emit =
-              if StreamPool.applies m then StreamPool.project m
+              if !distributed then Durable.project m
+              else if StreamPool.applies m then StreamPool.project m
               else if BatchPool.applies m then BatchPool.project m
               else ConcurrentPool.project m
             in
@@ -791,7 +798,7 @@ let () =
       in
       let filename =
         match join with
-        | None -> if !pool then m.name ^ ".llbc" else filename
+        | None -> if !pool || !distributed then m.name ^ ".llbc" else filename
         | Some _ -> "sections.llbc"
       in
       (* Apply the pre-passes *)
