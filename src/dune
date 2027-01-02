@@ -49,6 +49,7 @@
   BatchPool
   StreamPool
   Durable
+  Quorum
   ConstStrings
   Contexts
   ContextsBase

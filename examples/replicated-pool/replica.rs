@@ -1,0 +1,32 @@
+//! Protocol decisions shared by candidates, leaders and durable voters.
+pub mod storage;
+use storage::{read_terms, save, Store};
+
+pub fn advance(prepare: bool, ballot: u64, promised: u64, accepted: u64) -> (u64, u64, bool) {
+    if prepare {
+        if ballot > promised {
+            return (ballot, accepted, true);
+        }
+    } else if (ballot == promised) & (ballot > accepted) {
+        return (promised, ballot, true);
+    }
+    (promised, accepted, false)
+}
+
+pub fn quorum(a: bool, b: bool, c: bool) -> bool {
+    (a & b) | (b & c) | (a & c)
+}
+
+pub fn prefer(new: u64, old: u64) -> bool {
+    new > old
+}
+
+pub fn vote(store: &mut Store, prepare: bool, ballot: u64, log: &[u8]) -> bool {
+    let (promised, accepted) = read_terms(store);
+    let (next, last, ack) = advance(prepare, ballot, promised, accepted);
+    save(store, next, last, log);
+    ack
+}
+
+#[cfg(test)]
+mod runtime;

@@ -774,7 +774,9 @@ let () =
                backend";
           try
             let projected, emit =
-              if !distributed then Durable.project m
+              if !distributed && StreamPool.has_entry m "vote" then
+                Quorum.project m
+              else if !distributed then Durable.project m
               else if StreamPool.applies m then StreamPool.project m
               else if BatchPool.applies m then BatchPool.project m
               else ConcurrentPool.project m
