@@ -101,7 +101,7 @@ let is_tuple (c : crate) id =
       true
   | _ -> false
 
-let core (c : crate) (f : fun_decl) =
+let core ?(name = "batch_route") ?(fn = "route") (c : crate) (f : fun_decl) =
   let keep =
     Charon.GAstUtils.TypeDecls.values c.type_decls
     |> List.filter (fun (t : type_decl) ->
@@ -109,14 +109,11 @@ let core (c : crate) (f : fun_decl) =
   in
   let id s = PeIdent (s, Disambiguator.zero) in
   let f =
-    {
-      f with
-      item_meta = { f.item_meta with name = [ id "batch_route"; id "route" ] };
-    }
+    { f with item_meta = { f.item_meta with name = [ id name; id fn ] } }
   in
   {
     c with
-    name = "batch_route";
+    name;
     entry_point = None;
     fun_decls = FunDeclId.Map.of_list [ (f.def_id, Ok f) ];
     type_decls =

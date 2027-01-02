@@ -768,7 +768,8 @@ let () =
               "Use -concurrent-pool with a single Lean backend";
           try
             let projected, emit =
-              if BatchPool.applies m then BatchPool.project m
+              if StreamPool.applies m then StreamPool.project m
+              else if BatchPool.applies m then BatchPool.project m
               else ConcurrentPool.project m
             in
             (projected, Some emit)

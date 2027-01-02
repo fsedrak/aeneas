@@ -1,5 +1,7 @@
 # A runtime-sized Rust batch pool
 
+For a producer that sends while workers repeatedly receive, see the [blocking pool](../stream-pool).
+
 [batch.rs](batch.rs) accepts a worker count, queue capacity, FIFO of u32
 tickets, cancellation value and notification-loss flag. A single extraction
 covers all runtime sizes, including zero. The parent admits the first

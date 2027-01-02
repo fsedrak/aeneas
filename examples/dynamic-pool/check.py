@@ -1,5 +1,4 @@
 """Regenerate from fresh Rust crates, including layout and semantic mutations."""
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -8,6 +7,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE.parent))
+from llbc_fixture import renumber
 BACKEND = ROOT / "backends/lean"
 MODULE = Path("Aeneas/Concurrent")
 BIN = ROOT / "src/_build/default/main.exe"
@@ -33,45 +34,6 @@ def change(old, new, source=SRC):
     return source.replace(old, new)
 
 
-def renumber(filename):
-    """Reverse temporary IDs, keeping only the return slot and argument ABI."""
-    doc = json.loads(filename.read_text())
-    changed = 0
-    for item in doc["translated"]["fun_decls"]:
-        if "Ok" not in item:
-            continue
-        f = item["Ok"]
-        if not f["item_meta"]["is_local"] or "Structured" not in f["body"]:
-            continue
-        body = f["body"]["Structured"]
-        table = body["locals"]
-        slots = table["locals"]
-        first = table["arg_count"] + 1
-        if table["arg_count"] == 3:  # Leave the pure routing helper alone.
-            continue
-        ids = list(range(first)) + list(reversed(range(first, len(slots))))
-
-        def rewrite(node):
-            if isinstance(node, list):
-                for element in node:
-                    rewrite(element)
-            elif isinstance(node, dict):
-                for key, value in node.items():
-                    if key in ("Local", "StorageLive", "StorageDead") and isinstance(value, int):
-                        node[key] = ids[value]
-                    else:
-                        rewrite(value)
-
-        rewrite(body["body"])
-        for slot in slots:
-            slot["index"] = ids[slot["index"]]
-        slots.sort(key=lambda slot: slot["index"])
-        changed += ids != sorted(ids)
-    if changed < 3:
-        raise RuntimeError("expected to renumber parent and both closures")
-    filename.write_text(json.dumps(doc))
-
-
 def extract(base, name, src, reject=False):
     folder = base / name
     folder.mkdir()
@@ -81,7 +43,7 @@ def extract(base, name, src, reject=False):
     run(folder, "charon", "rustc", "--preset=aeneas", "--no-dedup-serialized-ast",
         "--dest-file=input.llbc", "--", "--crate-type", "lib", "--edition", "2021", rust)
     if name == "renumbered":
-        renumber(folder / "input.llbc")
+        renumber(folder / "input.llbc", skip_arity=3)
     dest = folder / MODULE
     dest.mkdir(parents=True)
     run(folder, BIN, "-backend", "lean", "-concurrent-pool", "input.llbc", "-dest", dest,

@@ -47,6 +47,7 @@
   Concurrent
   ConcurrentPool
   BatchPool
+  StreamPool
   ConstStrings
   Contexts
   ContextsBase
