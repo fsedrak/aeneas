@@ -4,6 +4,8 @@ module
 public import Aeneas.Concurrent.Cli
 public import Aeneas.Concurrent.Retry
 public import Aeneas.Concurrent.Wire
+public import Aeneas.Concurrent.Adapters
+public import Aeneas.Concurrent.Framing
 @[expose] public section
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
@@ -270,5 +272,127 @@ def bridge.run
       alloc.vec.VecU8.Insts.BindingsCliSink { io, group := none }
       (alloc.vec.Vec.new Std.U8) plan
   ok (code, bytes, driver.io)
+
+/-- Trait declaration: [bindings::tcp::System]
+    Source: 'tcp.rs', lines 9:0-16:1
+    Visibility: public -/
+structure tcp.System (Self : Type _) where
+  adaptersSocketInst : adapters.Socket Self
+  adaptersSourceInst : adapters.Source Self
+  connect : Self → core.net.socket_addr.SocketAddr → Std.U64 → Result
+    (Bool × Self)
+  read_timeout : Self → Std.U64 → Result (Bool × Self)
+  write_timeout : Self → Std.U64 → Result (Bool × Self)
+  nodelay : Self → Bool → Result (Bool × Self)
+  release : Self → Result Self
+  sleep : Self → Std.U64 → Result Self
+
+/-- [bindings::tcp::Tcp]
+    Source: 'tcp.rs', lines 18:0-18:25
+    Visibility: public -/
+@[reducible]
+def tcp.Tcp (S : Type _) := S
+
+/-- [bindings::tcp::response]: loop body 0:
+    Source: 'tcp.rs', lines 22:4-32:5 -/
+@[rust_loop_body]
+def tcp.response_loop.body
+  {S : Type _} (adaptersSourceInst : adapters.Source S) (s : S)
+  (buf : alloc.vec.Vec Std.U8) :
+  Result (ControlFlow (S × (alloc.vec.Vec Std.U8)) ((Option (alloc.vec.Vec
+    Std.U8)) × S))
+  := do
+  let (i, s1) ← adapters.next adaptersSourceInst s
+  match i with
+  | adapters.Input.Chunk chunk =>
+    let s2 := alloc.vec.Vec.deref chunk
+    let (b, buf1) ← framing.feed buf s2 256#usize
+    if b
+    then ok (cont (s1, buf1))
+    else ok (done (none, s1))
+  | adapters.Input.Interrupted => ok (done (none, s1))
+  | adapters.Input.Eof => ok (done (some buf, s1))
+  | adapters.Input.Failed => ok (done (none, s1))
+
+/-- [bindings::tcp::response]: loop 0:
+    Source: 'tcp.rs', lines 22:4-32:5 -/
+@[rust_loop]
+def tcp.response_loop
+  {S : Type _} (adaptersSourceInst : adapters.Source S) (s : S)
+  (buf : alloc.vec.Vec Std.U8) :
+  Result ((Option (alloc.vec.Vec Std.U8)) × S)
+  := do
+  loop
+    (fun (s1, buf1) => tcp.response_loop.body adaptersSourceInst s1 buf1)
+    (s, buf)
+
+/-- [bindings::tcp::response]:
+    Source: 'tcp.rs', lines 20:0-33:1 -/
+@[reducible]
+def tcp.response
+  {S : Type _} (adaptersSourceInst : adapters.Source S) (s : S) :
+  Result ((Option (alloc.vec.Vec Std.U8)) × S)
+  := do
+  tcp.response_loop adaptersSourceInst s (alloc.vec.Vec.new Std.U8)
+
+/-- [bindings::tcp::connected]:
+    Source: 'tcp.rs', lines 35:0-49:1 -/
+def tcp.connected
+  {S : Type _} (SystemInst : tcp.System S) (s : S)
+  (packet : Array Std.U8 9#usize) :
+  Result ((Option (alloc.vec.Vec Std.U8)) × S)
+  := do
+  let (b, s1) ← SystemInst.read_timeout s 5000#u64
+  if b
+  then
+    let (b1, s2) ← SystemInst.write_timeout s1 5000#u64
+    if b1
+    then
+      let (b2, s3) ← SystemInst.nodelay s2 true
+      if b2
+      then
+        let s4 ← lift (Array.to_slice packet)
+        let (b3, s5) ← adapters.transmit SystemInst.adaptersSocketInst s3 s4
+        if b3
+        then tcp.response SystemInst.adaptersSourceInst s5
+        else ok (none, s5)
+      else ok (none, s3)
+    else ok (none, s2)
+  else ok (none, s1)
+
+/-- [bindings::tcp::{impl bindings::bridge::Channel for bindings::tcp::Tcp<S>}::pause]:
+    Source: 'tcp.rs', lines 60:4-62:5
+    Visibility: public -/
+def tcp.Tcp.Insts.BindingsBridgeChannel.pause
+  {S : Type _} (SystemInst : tcp.System S) (self : tcp.Tcp S) :
+  Result (tcp.Tcp S)
+  := do
+  let t ← SystemInst.sleep self 60#u64
+  ok t
+
+/-- [bindings::tcp::{impl bindings::bridge::Channel for bindings::tcp::Tcp<S>}::exchange]:
+    Source: 'tcp.rs', lines 52:4-59:5
+    Visibility: public -/
+def tcp.Tcp.Insts.BindingsBridgeChannel.exchange
+  {S : Type _} (SystemInst : tcp.System S) (self : tcp.Tcp S)
+  (addr : core.net.socket_addr.SocketAddr) (packet : Array Std.U8 9#usize) :
+  Result ((Option (alloc.vec.Vec Std.U8)) × (tcp.Tcp S))
+  := do
+  let (b, t) ← SystemInst.connect self addr 2000#u64
+  if b
+  then
+    let (result, t1) ← tcp.connected SystemInst t packet
+    let t2 ← SystemInst.release t1
+    ok (result, t2)
+  else ok (none, t)
+
+/-- Trait implementation: [bindings::tcp::{impl bindings::bridge::Channel for bindings::tcp::Tcp<S>}]
+    Source: 'tcp.rs', lines 51:0-63:1 -/
+@[reducible]
+def tcp.Tcp.Insts.BindingsBridgeChannel {S : Type _} (SystemInst : tcp.System
+  S) : bridge.Channel (tcp.Tcp S) := {
+  exchange := tcp.Tcp.Insts.BindingsBridgeChannel.exchange SystemInst
+  pause := tcp.Tcp.Insts.BindingsBridgeChannel.pause SystemInst
+}
 
 end bindings

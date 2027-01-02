@@ -271,10 +271,10 @@ corresponding durable row under the same assumptions as
 
 The executable uses [bridge.rs](bridge.rs) for the driver, retry exchange,
 socket conversion and vector sink. [bindings.rs](bindings.rs) groups those
-adapters with the same CLI, retry and wire modules used by the binary.
+adapters with the CLI, retry, wire, framing, I/O and TCP modules used by the binary.
 Charon includes the Rust `core::net` implementations. The regeneration
 script links the [generated adapters](../../backends/lean/Aeneas/Concurrent/Bindings.lean)
-to the separately extracted CLI, retry and wire declarations by source
+to the separately extracted CLI, retry, wire, framing and I/O declarations by source
 module, rejecting unknown declarations and incomplete extractions.
 
 * [SocketProof](../../backends/lean/Aeneas/Concurrent/SocketProof.lean)
@@ -295,13 +295,36 @@ module, rejecting unknown declarations and incomplete extractions.
   completion and exact vector contents for retrying commands under the
   execution and progress assumptions above.
 
-The remaining channel contract takes an actual socket address and a
-nine-byte packet and returns a response vector or transport failure.
-A pause leaves the logical network state unchanged. The model assumes
-each attempted exchange returns and the ordered endpoints identify the
-intended voters. OS argument collection, the TCP channel implementation,
-wall-clock scheduling, physical allocation, stderr, the final stdout
-write and process exit remain outside this theorem. The administrative
+### Client TCP channel
+
+The executable and Aeneas both use [tcp.rs](tcp.rs).
+[TcpProof](../../backends/lean/Aeneas/Concurrent/TcpProof.lean) models a
+session as a finite trace of primitive operations. `session_eq` proves that
+the extracted exchange produces the specified reply and final device state.
+It requests a 2,000 ms connect timeout, then 5,000 ms each for reads and
+writes, then TCP_NODELAY. A failed configuration stops the exchange.
+Every successful connect ends in release, including on failure.
+
+The client handles short writes and interruptions, shuts down the write
+half after all nine bytes and reads through EOF. A read failure discards
+even a syntactically complete line. A 257th byte fails the exchange.
+`once` covers one-shot output and exit codes. Retries pause for 60 ms
+immediately before peer index 2 in each rotation. `waits_eq` gives the
+requested sleep time for n attempts as `60 * floor(n / 3)` milliseconds.
+
+`Physical` relates the primitive trace of each attempted RPC to the raw
+network model at the same address and packet. Sleep can change device
+state. Under this relation, the recorded history, stable election and
+successful communication window, `tcp_end_to_end` proves linearizability,
+conditional completion, exit status and exact output bytes matching the
+durable row. The endpoint order must identify the intended voters.
+
+[native.rs](native.rs) binds the primitives to Rust std and [port.rs](port.rs).
+The LLBC checks inspect direct call targets. They do not prove Rust std,
+kernel behavior or elapsed time. The timeouts apply per operation, so a
+slow peer can keep an exchange open. Progress assumes finite I/O traces.
+OS argument collection, allocation, scheduling, stderr, the final stdout
+write and process exit remain outside the proof. The administrative
 commands `init`, `serve` and `worker` have separate argument handling.
 
 ### Byte codecs and RPCs
@@ -444,7 +467,13 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs 28 Rust tests and 14 local process scenarios.
+toolchains. `--runtime-only` runs 34 Rust tests and 15 local process scenarios.
+Scripted TCP tests cover each setup failure, all short request splits,
+failed shutdown, interrupted transfers, 255–257 byte replies and retries
+after a valid line followed by a read failure. Loopback tests check the
+socket options, read timeout with withheld EOF and third-peer delay.
+Thirteen proof mutations change setup, release, framing, failure handling
+and backoff. Three native mutations change units or the socket setter.
 Concrete-driver tests inject zero through eighteen failed attempts before a
 successful read or write. They check socket addresses, request bytes, pause
 positions, invalid routes, nonempty vector prefixes and all 256 byte values.

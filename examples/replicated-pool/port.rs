@@ -15,7 +15,7 @@ impl<'a, T> Port<'a, T> {
             error: None,
         }
     }
-    fn failure(self) -> io::Error {
+    pub(crate) fn failure(self) -> io::Error {
         self.error
             .unwrap_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
     }

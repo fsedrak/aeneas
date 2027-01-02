@@ -1,4 +1,4 @@
-import Aeneas.Concurrent.SocketProof
+import Aeneas.Concurrent.TcpProof
 open Aeneas.Std Aeneas.Concurrent.Replica
 
 def first : State Entry := promise (promise {} .a 3#u64) .b 3#u64
@@ -593,3 +593,22 @@ example : cli.display buffer [] .NoQuorum = .ok (3#u8,ascii "NO_QUORUM\n") := by
 #print axioms Client.CLI.Concrete.be128
 #print axioms Client.CLI.Concrete.v4_host
 #print axioms Client.CLI.Concrete.endpoint_roundtrip
+
+-- The third attempt incurs the first delay, even when it succeeds.
+example : Client.CLI.Concrete.TCP.waits 2 = 0 := by rfl
+example : Client.CLI.Concrete.TCP.waits 3 = 60 := by rfl
+example : Client.CLI.Concrete.TCP.waits 1000 = 19980 := by
+  rw [Client.CLI.Concrete.TCP.waits_eq]
+
+#print axioms Client.CLI.Concrete.TCP.receive_eq
+#print axioms Client.CLI.Concrete.TCP.connected_eq
+#print axioms Client.CLI.Concrete.TCP.session_eq
+#print axioms Client.CLI.Concrete.TCP.pause_eq
+#print axioms Client.CLI.Concrete.TCP.rotation
+#print axioms Client.CLI.Concrete.TCP.waits_eq
+#print axioms Client.CLI.Concrete.TCP.step_eq
+#print axioms Client.CLI.Concrete.TCP.history
+#print axioms Client.CLI.Concrete.TCP.retried
+#print axioms Client.CLI.Concrete.TCP.invalid
+#print axioms Client.CLI.Concrete.TCP.once
+#print axioms Client.CLI.Concrete.TCP.tcp_end_to_end

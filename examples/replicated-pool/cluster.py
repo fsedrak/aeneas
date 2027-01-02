@@ -497,3 +497,48 @@ def cli_cases():
     print("passed cli_cases")
 
 cli_cases()
+
+def tcp_deadlines():
+    from contextlib import ExitStack
+    import struct
+    with ExitStack() as stack:
+        servers = []
+        for _ in range(3):
+            s = stack.enter_context(socket.socket())
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            s.settimeout(8)
+            servers.append(s)
+        endpoints = ["%s:%s" % s.getsockname() for s in servers]
+        packet = struct.pack(">BII", 12, 1, 0)
+        with subprocess.Popen([BIN,"get",endpoints[0],"1"],
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE) as p:
+            with servers[0].accept()[0] as conn:
+                conn.settimeout(3)
+                with conn.makefile("rb") as f:
+                    assert f.read() == packet
+                start = time.monotonic()
+                conn.sendall(b"ABSENT\n")
+                out,err = p.communicate(timeout=10)
+                assert time.monotonic()-start >= 4.5
+                assert (p.returncode,out) == (1,b""),err
+        with subprocess.Popen([BIN,"retry-get",",".join(endpoints),"1"],
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE) as p:
+            try:
+                for i,server in enumerate(servers):
+                    with server.accept()[0] as conn:
+                        if i == 2:
+                            assert time.monotonic()-start >= .05
+                        conn.settimeout(3)
+                        with conn.makefile("rb") as f:
+                            assert f.read() == packet
+                        conn.sendall(b"ABSENT\n" if i == 2 else b"NO_QUORUM\n")
+                        start = time.monotonic()
+                out,err = p.communicate(timeout=5)
+                assert (p.returncode,out) == (0,b"ABSENT\n"),err
+            finally:
+                if p.poll() is None:
+                    p.kill()
+    print("passed tcp_deadlines")
+
+tcp_deadlines()

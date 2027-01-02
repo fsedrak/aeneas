@@ -1,4 +1,5 @@
 """Regenerate voter and quorum logic together, then compile fresh Lean modules."""
+import json
 import os
 import re
 from pathlib import Path
@@ -11,7 +12,7 @@ from pool_fixture import BIN, LEAN, MOD, run
 from llbc_fixture import renumber
 
 SRC = (HERE/"replica.rs").read_text()
-MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof", "Bindings", "SinkProof", "BridgeProof", "SocketProof"]
+MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof", "Bindings", "SinkProof", "BridgeProof", "SocketProof", "TcpProof"]
 
 
 def change(old, new):
@@ -20,6 +21,8 @@ def change(old, new):
     return SRC.replace(old,new)
 
 
+NATIVE = (HERE/"native.rs").read_text()
+TCP = (HERE/"tcp.rs").read_text()
 BRIDGE = (HERE/"bridge.rs").read_text()
 CLI = (HERE/"cli.rs").read_text()
 RETRY = (HERE/"retry.rs").read_text()
@@ -31,11 +34,77 @@ FRAME = (HERE/"framing.rs").read_text()
 WIRE = (HERE/"wire.rs").read_text()
 
 
-def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=PORT):
+def native_calls(file):
+    """Check direct call targets at the std boundary, independently of local IDs."""
+    decls = json.loads(file.read_bytes())["translated"]["fun_decls"]
+
+    def qualified(f):
+        node = f["item_meta"]["name"]
+        parts = []
+        while node:
+            elem = node["Untagged"]["elem"]
+            if "Ident" in elem:
+                parts.append(elem["Ident"][0])
+            node = node["Untagged"]["parent"]
+        return "::".join(reversed(parts))
+
+    def calls(node):
+        if isinstance(node, list):
+            for child in node:
+                yield from calls(child)
+        elif isinstance(node, dict):
+            if "Call" in node:
+                call = node["Call"]
+                kind = call.get("call", call)["func"].get("Regular", {}).get("kind", {})
+                if "Fun" in kind:
+                    yield qualified(decls[kind["Fun"]]["Ok"])
+            for child in node.values():
+                yield from calls(child)
+
+    ms = "core::time::from_millis"
+    tcp = "std::net::tcp::"
+    native = "replica::native::"
+    port = "replica::port::"
+    expected = {
+        "connect": [ms, tcp+"connect_timeout"],
+        "sleep": [ms, "std::thread::functions::sleep"],
+        "release": [],
+    }
+    for option in ("read_timeout", "write_timeout", "nodelay"):
+        expected[option] = [native+"configure"]
+        expected[option+"::call_once"] = ([] if option == "nodelay" else [ms]) + [tcp+"set_"+option]
+    for method in ("put", "get", "close_write"):
+        expected[method] = ["core::option::as_mut", port+"new", port+method, port+"failure"]
+    pending = {native+k: v for k,v in expected.items()}
+    for entry in decls:
+        if "Ok" in entry:
+            f = entry["Ok"]
+            name = qualified(f)
+            if name in pending:
+                actual = list(calls(f["body"]))
+                if actual != pending.pop(name):
+                    return name
+    return next(iter(pending), None)
+
+
+def check_native(base):
+    for name, old, new, method in [
+        ("units", "sleep(Duration::from_millis", "sleep(Duration::from_secs", "sleep"),
+        ("setter", "set_read_timeout", "set_write_timeout", "read_timeout::call_once"),
+        ("connect_units", "&addr, Duration::from_millis", "&addr, Duration::from_secs", "connect"),
+    ]:
+        assert NATIVE.count(old) == 1
+        extract(base, name, SRC, native=NATIVE.replace(old,new), mismatch=method)
+
+
+def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=PORT,
+            native=NATIVE, mismatch=None):
     path = base/name
     dest = path/MOD
     dest.mkdir(parents=True)
     (path/"replica.rs").write_text(src)
+    (path/"tcp.rs").write_text(TCP)
+    (path/"native.rs").write_text(native)
     (path/"bridge.rs").write_text(BRIDGE)
     (path/"cli.rs").write_text(CLI)
     (path/"retry.rs").write_text(RETRY)
@@ -54,6 +123,13 @@ def extract(base, name, src, mode="same", driver=NODE, storage=STORAGE, port=POR
         "--dest-file=input.llbc","--","--crate-type","lib","--edition","2021","replica.rs")
     if name == "renumber":
         renumber(path/"input.llbc")
+    if name in ("original","renumber") or mismatch:
+        bad = native_calls(path/"input.llbc")
+        if mismatch and bad == "replica::native::"+mismatch:
+            print("Rejected", name)
+            return
+        if bad or mismatch:
+            raise RuntimeError(f"unexpected native call check {bad}, expected {mismatch}")
     run(path,BIN,"-backend","lean","-distributed","input.llbc","-dest",dest,
         error="LLBC" if mode == "reject" else None)
     if mode == "reject":
@@ -103,22 +179,22 @@ def link_bindings(file):
     if trailer.strip() or re.search(r"\b(sorry|axiom)\b", body):
         raise ValueError("incomplete binding extraction")
     blocks = re.split(r"(?m)(?=^/-- )", body.strip())
-    imports = "".join("public import Aeneas.Concurrent."+m+"\n" for m in ("Cli","Retry","Wire"))
+    imports = "".join("public import Aeneas.Concurrent."+m+"\n" for m in ("Cli","Retry","Wire","Adapters","Framing"))
     output = header.replace("public import Aeneas\n", imports)+"namespace bindings\n\n"
     for block in filter(None,blocks):
         label = block.splitlines()[0].split("[",1)[1]
-        if label.startswith(("bindings::cli::","bindings::retry::","bindings::wire::")):
+        if label.startswith(("bindings::cli::","bindings::retry::","bindings::wire::","bindings::adapters::","bindings::framing::","core::slice::cmp::")):
             continue
-        if not label.startswith(("bindings::bridge::","core::net::")):
+        if not label.startswith(("bindings::bridge::","bindings::tcp::","core::net::")):
             raise ValueError("unexpected declaration "+label)
         output += block.rstrip()+"\n\n"
     file.write_text(output+"end bindings\n")
 
 
-def bindings(path,source,compare=False):
+def bindings(path,source,compare=False,tcp=TCP):
     dest = path/MOD
     dest.mkdir(parents=True,exist_ok=True)
-    for name,src in [("bridge",source),("wire",WIRE),("retry",RETRY),("cli",CLI)]:
+    for name,src in [("tcp",tcp),("adapters",ADAPTERS),("framing",FRAME),("bridge",source),("wire",WIRE),("retry",RETRY),("cli",CLI)]:
         (path/(name+".rs")).write_text(src)
     (path/"bindings.rs").write_bytes((HERE/"bindings.rs").read_bytes())
     run(path,"charon","rustc","--include","core::net","--preset=aeneas",
@@ -144,7 +220,7 @@ def verify(path, fail=None):
         modules = ["Cli","CliProof"]
     if fail and fail[0] in ("EndpointProof","ConsoleProof","CommandProof"):
         modules = ["Cli",fail[0]]
-    if fail and fail[0] in ("SinkProof","BridgeProof"):
+    if fail and fail[0] in ("SinkProof","BridgeProof","TcpProof"):
         modules = ["Bindings",fail[0]]
     lib = LEAN/".lake/build/lib/lean"
     for pattern in ("Aeneas.*","Aeneas/*","Aeneas/Concurrent/*"):
@@ -183,6 +259,29 @@ def check_ports(base):
     ]:
         assert STORAGE.count(a)+PORT.count(a)==1, name
         extract(base,name,SRC,"reject",storage=STORAGE.replace(a,b),port=PORT.replace(a,b))
+
+
+def check_tcp(base):
+    for name,a,b in [
+        ("connect_budget","addr, 2000","addr, 2001"),
+        ("read_budget","read_timeout(5000)","read_timeout(5001)"),
+        ("write_budget","write_timeout(5000)","write_timeout(0)"),
+        ("swap_options","read_timeout(5000)","write_timeout(5000)"),
+        ("nagle","nodelay(true)","nodelay(false)"),
+        ("ignore_connect","!self.0.connect","self.0.connect"),
+        ("skip_release","self.0.release();",""),
+        ("send_failure","!adapters::transmit","adapters::transmit"),
+        ("tcp_overflow","&chunk, 256","&chunk, 257"),
+        ("tcp_partial","_ => return None","_ => return Some(buf)"),
+        ("tcp_no_eof","Input::Eof => return Some(buf)","Input::Eof => return None"),
+        ("backoff_ms","sleep(60)","sleep(6)"),
+    ]:
+        assert TCP.count(a)==1,name
+        bindings(base/name,BRIDGE,tcp=TCP.replace(a,b))
+        verify(base/name,("TcpProof","error:"))
+    assert BRIDGE.count("if peer == 2") == 1
+    bindings(base/"early_pause",BRIDGE.replace("if peer == 2","if peer == 1"))
+    verify(base/"early_pause",("TcpProof","error:"))
 
 
 def check_bridge(base):
@@ -274,6 +373,8 @@ def check_retry(base):
 
 
 def check(base):
+    check_native(base)
+    check_tcp(base)
     check_bridge(base)
     check_commands(base)
     check_cli(base)

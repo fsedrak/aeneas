@@ -852,3 +852,208 @@ fn vec_sink_preserves_prefix() {
         b"follower 18446744073709551615 18446744073709551615 65536\n"
     );
 }
+
+mod tcp_tests {
+    use super::*;
+    use adapters::{Count, Input};
+    use bridge::Channel;
+    use std::{collections::VecDeque, net::SocketAddr};
+
+    enum Call {
+        Connect(u16, bool),
+        ReadTimeout(bool),
+        WriteTimeout(bool),
+        Nodelay(bool),
+        Put(usize, Count),
+        Close(bool),
+        Read(Input),
+        Release,
+        Pause,
+    }
+    use Call::*;
+    struct Script(VecDeque<Call>);
+    impl Script {
+        fn next(&mut self) -> Call {
+            self.0.pop_front().expect("unexpected TCP operation")
+        }
+    }
+    impl tcp::System for Script {
+        fn connect(&mut self, a: SocketAddr, ms: u64) -> bool {
+            let Connect(port, ok) = self.next() else {
+                panic!()
+            };
+            assert_eq!(a, SocketAddr::from(([127, 0, 0, 1], port)));
+            assert_eq!(ms, 2000);
+            ok
+        }
+        fn read_timeout(&mut self, ms: u64) -> bool {
+            assert_eq!(ms, 5000);
+            let ReadTimeout(ok) = self.next() else {
+                panic!()
+            };
+            ok
+        }
+        fn write_timeout(&mut self, ms: u64) -> bool {
+            assert_eq!(ms, 5000);
+            let WriteTimeout(ok) = self.next() else {
+                panic!()
+            };
+            ok
+        }
+        fn nodelay(&mut self, b: bool) -> bool {
+            assert!(b);
+            let Nodelay(ok) = self.next() else { panic!() };
+            ok
+        }
+        fn release(&mut self) {
+            assert!(matches!(self.next(), Release))
+        }
+        fn sleep(&mut self, ms: u64) {
+            assert_eq!(ms, 60);
+            assert!(matches!(self.next(), Pause))
+        }
+    }
+    const REQUEST: [u8; 9] = [12, 0, 0, 0, 1, 0, 0, 0, 0];
+    impl adapters::Sink for Script {
+        fn put(&mut self, bytes: &[u8]) -> Count {
+            let Put(offset, result) = self.next() else {
+                panic!()
+            };
+            assert_eq!(bytes, &REQUEST[offset..]);
+            result
+        }
+    }
+    impl adapters::Socket for Script {
+        fn close_write(&mut self) -> bool {
+            let Close(ok) = self.next() else { panic!() };
+            ok
+        }
+    }
+    impl adapters::Source for Script {
+        fn get(&mut self) -> Input {
+            let Read(result) = self.next() else { panic!() };
+            result
+        }
+    }
+    fn setup(port: u16) -> Vec<Call> {
+        vec![
+            Connect(port, true),
+            ReadTimeout(true),
+            WriteTimeout(true),
+            Nodelay(true),
+        ]
+    }
+    fn check(calls: Vec<Call>, expected: Option<Vec<u8>>) {
+        let mut io = tcp::Tcp(Script(calls.into()));
+        assert_eq!(
+            io.exchange("127.0.0.1:1".parse().unwrap(), REQUEST),
+            expected
+        );
+        assert!(io.0 .0.is_empty());
+    }
+    #[test]
+    fn setup_failures() {
+        for (i, fail) in [
+            Connect(1, false),
+            ReadTimeout(false),
+            WriteTimeout(false),
+            Nodelay(false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut calls = setup(1);
+            calls.truncate(i);
+            calls.push(fail);
+            if i != 0 {
+                calls.push(Release)
+            }
+            check(calls, None);
+        }
+    }
+    #[test]
+    fn split_and_interrupt() {
+        for n in 1..9 {
+            for k in 1..7 {
+                let mut calls = setup(1);
+                let b = b"ABSENT\n";
+                calls.extend([
+                    Put(0, Count::Wrote(n)),
+                    Put(n, Count::Interrupted),
+                    Put(n, Count::Wrote(9 - n)),
+                    Close(true),
+                    Read(Input::Chunk(b[..k].to_vec())),
+                    Read(Input::Interrupted),
+                    Read(Input::Chunk(b[k..].to_vec())),
+                    Read(Input::Eof),
+                    Release,
+                ]);
+                check(calls, Some(b.to_vec()));
+            }
+        }
+    }
+    #[test]
+    fn send_failures() {
+        for n in 0..9 {
+            for c in [Count::Wrote(0), Count::Wrote(10 - n), Count::Failed] {
+                let mut calls = setup(1);
+                if n > 0 {
+                    calls.push(Put(0, Count::Wrote(n)))
+                }
+                calls.extend([Put(n, c), Release]);
+                check(calls, None);
+            }
+        }
+        let mut calls = setup(1);
+        calls.extend([Put(0, Count::Wrote(9)), Close(false), Release]);
+        check(calls, None);
+    }
+    #[test]
+    fn reply_limit() {
+        for n in 255..=257 {
+            let mut calls = setup(1);
+            calls.extend([
+                Put(0, Count::Wrote(9)),
+                Close(true),
+                Read(Input::Chunk(vec![1; 254])),
+                Read(Input::Chunk(vec![1; n - 254])),
+            ]);
+            if n <= 256 {
+                calls.push(Read(Input::Eof))
+            }
+            calls.push(Release);
+            check(calls, (n <= 256).then(|| vec![1; n]));
+        }
+    }
+    #[test]
+    fn retry_after_timeout() {
+        let group = b"127.0.0.1:1,127.0.0.1:2,127.0.0.1:3";
+        for n in 0..=12 {
+            let mut calls = vec![];
+            for i in 0..=n {
+                if i % 3 == 2 {
+                    calls.push(Pause)
+                }
+                calls.extend(setup(i % 3 + 1));
+                let line = if i == n {
+                    b"ABSENT\n".to_vec()
+                } else {
+                    b"OK 1 7 9 true\n".to_vec()
+                };
+                calls.extend([
+                    Put(0, Count::Wrote(9)),
+                    Close(true),
+                    Read(Input::Chunk(line)),
+                    Read(if i == n { Input::Eof } else { Input::Failed }),
+                    Release,
+                ]);
+            }
+            let (code, out, tcp::Tcp(Script(left))) = bridge::run(
+                tcp::Tcp(Script(calls.into())),
+                cli::dispatch(b"retry-get", 4, group, b"1", b""),
+            );
+            assert_eq!((code, out), (0, b"ABSENT\n".to_vec()));
+            assert!(left.is_empty());
+        }
+    }
+}

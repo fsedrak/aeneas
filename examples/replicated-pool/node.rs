@@ -411,32 +411,6 @@ fn group(s: &str) -> Peers {
     assert!(p.iter().all(|a| a.port() != 0 && !a.ip().is_unspecified()));
     p
 }
-fn client_rpc(addr: SocketAddr, packet: [u8; 9]) -> io::Result<Vec<u8>> {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    timeout(&s, Duration::from_secs(5))?;
-    transmit(&mut s, &packet)?;
-    receive(&mut s, 256)
-}
-
-struct TcpChannel(Option<io::Error>);
-impl bridge::Channel for TcpChannel {
-    fn exchange(&mut self, addr: SocketAddr, packet: [u8; 9]) -> Option<Vec<u8>> {
-        match client_rpc(addr, packet) {
-            Ok(bytes) => {
-                self.0 = None;
-                Some(bytes)
-            }
-            Err(e) => {
-                self.0 = Some(e);
-                None
-            }
-        }
-    }
-    fn pause(&mut self) {
-        thread::sleep(Duration::from_millis(60))
-    }
-}
-
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -446,12 +420,15 @@ fn usage() -> io::Error {
 
 fn run_client(plan: Option<cli::Plan>) -> io::Result<()> {
     use std::io::Write;
-    let (code, bytes, channel) = bridge::run(
-        TcpChannel(if plan.is_none() { Some(usage()) } else { None }),
-        plan,
-    );
+    let bad_input = plan.is_none();
+    let (code, bytes, channel) =
+        bridge::run(crate::tcp::Tcp(crate::native::Native::default()), plan);
     if code == 1 {
-        return Err(channel.0.unwrap_or_else(invalid));
+        return Err(if bad_input {
+            usage()
+        } else {
+            channel.0.error.unwrap_or_else(invalid)
+        });
     }
     io::stdout().lock().write_all(&bytes)?;
     if code != 0 {

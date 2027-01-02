@@ -48,5 +48,7 @@ pub mod wire;
 pub mod adapters;
 pub mod bridge;
 pub mod cli;
+pub mod native;
 pub mod port;
 pub mod retry;
+pub mod tcp;
