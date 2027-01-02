@@ -10,7 +10,7 @@ from pool_fixture import BIN, LEAN, MOD, run
 from llbc_fixture import renumber
 
 SRC = (HERE/"replica.rs").read_text()
-MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof"]
+MODULES = ["ReplicaCore", "ReplicaIR", "ReplicaProgram", "ReplicaProof", "ReplicaEndToEnd", "Driver", "Linearizable", "Timed", "Wire", "WireProof", "Transport", "RoundTrip", "Framing", "StreamProof", "ReplicaStream", "Adapters", "AdapterProof", "Retry", "RetryProof", "ClientRefinement", "Cli", "CliProof", "EndpointProof", "ConsoleProof", "CommandProof"]
 
 
 def change(old, new):
@@ -81,6 +81,10 @@ def codec(path,src,compare=False,crate="wire"):
     run(path,"charon","rustc","--preset=aeneas","--no-dedup-serialized-ast",
         "--dest-file="+llbc,"--","--crate-type","lib","--edition","2021",rust)
     run(path,BIN,"-backend","lean",llbc,"-dest",dest)
+    if crate == "cli":
+        # The Lean pretty printer leaves a space after wrapped trait parameters.
+        generated = dest/"Cli.lean"
+        generated.write_text("".join(line.rstrip()+"\n" for line in generated.read_text().splitlines()))
     if compare:
         file = crate.capitalize()+".lean"
         run(path,"diff","-u",LEAN/MOD/file,dest/file)
@@ -98,6 +102,8 @@ def verify(path, fail=None):
         modules = ["Retry","RetryProof"]
     if fail and fail[0] == "CliProof":
         modules = ["Cli","CliProof"]
+    if fail and fail[0] in ("EndpointProof","ConsoleProof","CommandProof"):
+        modules = ["Cli",fail[0]]
     lib = LEAN/".lake/build/lib/lean"
     for pattern in ("Aeneas.*","Aeneas/*","Aeneas/Concurrent/*"):
         for item in lib.glob(pattern):
@@ -135,6 +141,34 @@ def check_ports(base):
     ]:
         assert STORAGE.count(a)+PORT.count(a)==1, name
         extract(base,name,SRC,"reject",storage=STORAGE.replace(a,b),port=PORT.replace(a,b))
+
+
+def check_commands(base):
+    for name,a,b in [
+        ("ipv4_range","n > 255","n > 256"),
+        ("ipv4_order","[a, b, c, d]","[a, c, b, d]"),
+        ("ipv6_gap","double(s)",'strip(s, b":")'),
+        ("ipv6_shift","right: (r << 16)","right: (r << 15)"),
+        ("scope_id","small(u, 93)","small(u, 94)"),
+        ("port_range","port > 65535","port > 65536"),
+        ("peer_reuse","same(a, c)","same(a, b)"),
+        ("peer_index","1 => Some(g.1)","1 => Some(g.0)"),
+        ("retry_dispatch","return Some(Plan::Retry(g, k, v))","return Some(Plan::Retry(g, k, None))"),
+        ("status_dispatch","Plan::Once(a, 10","Plan::Once(a, 11"),
+        ("print_digit","48 + (n % 10)","49 + (n % 10)"),
+        ("print_generation","field(out, g as u64)","field(out, v as u64)"),
+        ("print_exit","return 3;","return 2;"),
+        ("invoke_retry","d.retry(g, k, v)","d.retry(g, k, None)"),
+        ("invoke_failure","None => 1,\n        Some(Plan::Once","None => 0,\n        Some(Plan::Once"),
+        ("invoke_row","Response::Found(i, x, t, f)","Response::Found(i, x, t, !f)"),
+        ("print_stored",'b"STORED"','b"STORE"'),
+    ]:
+        assert CLI.count(a)==1, name
+        codec(base/name,CLI.replace(a,b),crate="cli")
+        target="ConsoleProof" if name.startswith("print_") else "EndpointProof"
+        if name.startswith("invoke_"):
+            target="CommandProof"
+        verify(base/name,(target,"error:"))
 
 
 def check_cli(base):
@@ -175,6 +209,7 @@ def check_retry(base):
 
 
 def check(base):
+    check_commands(base)
     check_cli(base)
     check_retry(base)
     check_ports(base)

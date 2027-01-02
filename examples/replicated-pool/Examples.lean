@@ -1,4 +1,4 @@
-import Aeneas.Concurrent.CliProof
+import Aeneas.Concurrent.CommandProof
 open Aeneas.Std Aeneas.Concurrent.Replica
 
 def first : State Entry := promise (promise {} .a 3#u64) .b 3#u64
@@ -505,3 +505,60 @@ example : cli.response (token "ABSENT\n" (by decide)) 11#u8 7#u32 = .ok none := 
 #print axioms Client.CLI.single_eq
 #print axioms Client.CLI.parsed_eq
 #print axioms Client.CLI.cli_end_to_end
+
+example : cli.dispatch (token "status" (by decide)) 3#usize
+    (token "127.0.0.1:9000" (by decide)) (token "" (by decide)) (token "" (by decide)) =
+    .ok (some (.Once ⟨false,2130706433#u128,0#u32,9000#u16⟩ 10#u8 0#u32 0#u32)) := by
+  rw [dispatch_eq]
+  rfl
+
+example : cli.endpoint (token "1.2.3.4:65536" (by decide)) 0#u8 = .ok none := by
+  rw [endpoint_eq]
+  rfl
+
+example : cli.display buffer [] (.Found 7#u32 42#u32 2#u32 true) =
+    .ok (0#u8,ascii "OK 7 42 2 true\n") := by
+  rw [display_eq]
+  simp [exitCode,printed,rowBytes]
+  rw [digits.eq_def 7, digits.eq_def 42, digits.eq_def 2]
+  simp
+  rw [digits.eq_def 4]
+  rfl
+
+example : cli.display buffer [] .NoQuorum = .ok (3#u8,ascii "NO_QUORUM\n") := by
+  rw [display_eq]
+  rfl
+
+#print axioms Client.CLI.starts_eq
+#print axioms Client.CLI.octet_eq
+#print axioms Client.CLI.ipv4_eq
+#print axioms Client.CLI.hex_eq
+#print axioms Client.CLI.shift4
+#print axioms Client.CLI.extend_eq
+#print axioms Client.CLI.hextet_eq
+#print axioms Client.CLI.shift_eq
+#print axioms Client.CLI.upper_eq
+#print axioms Client.CLI.put_eq
+#print axioms Client.CLI.component_eq
+#print axioms Client.CLI.double_eq
+#print axioms Client.CLI.slot_eq
+#print axioms Client.CLI.ipv6_eq
+#print axioms Client.CLI.host_eq
+#print axioms Client.CLI.endpoint_eq
+#print axioms Client.CLI.peers_eq
+#print axioms Client.CLI.route_eq
+#print axioms Client.CLI.dispatch_eq
+#print axioms Client.CLI.text_eq
+#print axioms Client.CLI.byte_eq
+#print axioms Client.CLI.decimal_eq
+#print axioms Client.CLI.field_eq
+#print axioms Client.CLI.row_line_eq
+#print axioms Client.CLI.display_eq
+#print axioms Client.CLI.stored_eq
+#print axioms Client.CLI.render_eq
+#print axioms Client.CLI.routed_eq
+#print axioms Client.CLI.voter_route
+#print axioms Client.CLI.once_eq
+#print axioms Client.CLI.command_eq
+#print axioms Client.CLI.invoked_eq
+#print axioms Client.CLI.command_end_to_end

@@ -233,11 +233,47 @@ valid retry command returns the logical history's answer and the same view
 of the durable worker model under the execution and progress assumptions
 above. A correctly formatted reply alone cannot establish a quorum.
 
-Lean models the glue between extracted functions, including the mapping
-of parser results to retry outcomes. OS argument collection, endpoint
-parsing and routing, command dispatch, socket calls and printing remain
-process-level tests. The administrative commands `init`, `serve` and
-`worker` have separate argument handling.
+### Endpoint selection, dispatch and stdout
+
+[EndpointProof](../../backends/lean/Aeneas/Concurrent/EndpointProof.lean)
+specifies numeric endpoints. The client accepts dotted decimal IPv4 and
+bracketed IPv6, including a single compressed gap, a final IPv4 pair and
+an optional numeric scope ID. An IPv6 address has eight 16-bit slots.
+Each step shifts the words before the gap left, appending words after
+the gap on the right. An embedded IPv4 address consumes two slots.
+Ports are decimal u16 values. Hostnames and named interfaces are rejected.
+
+One-shot commands take one address. Retrying commands require exactly
+three distinct addresses with nonzero ports and specified IPs. Equality
+uses the family, address bits, scope and port, so alternative spellings
+of the same endpoint cannot fill two slots. Peer indices 0, 1 and 2 select
+the endpoints in argument order. Other indices produce no destination.
+The 60 ms backoff remains part of the runtime.
+
+[ConsoleProof](../../backends/lean/Aeneas/Concurrent/ConsoleProof.lean)
+models the byte sink by appending to a list. It proves decimal conversion
+by division by ten for arbitrary u64 values, and checks literal bytes,
+field order, spaces, flags, final LF and exit status. A completed retry
+write prints `STORED key winner`, even if the submitted value differed.
+A one-shot write prints the complete `OK` row.
+
+[CommandProof](../../backends/lean/Aeneas/Concurrent/CommandProof.lean)
+connects the extracted `dispatch` and `invoke` to the RPC and retry
+operations through a driver interface. `invoked_eq` proves agreement
+with the Lean command model for arbitrary input slices and network
+outcomes. Invalid commands and failed one-shot calls produce exit
+status 1 with empty stdout. `command_end_to_end` links the output bytes
+and successful exit of a retrying call to its linearization and the
+corresponding durable row under the same assumptions as
+`client_end_to_end`.
+
+The proof starts with argv slices and ends with buffered stdout and an
+exit status. It instantiates the driver and byte sink in Lean. OS argument
+collection, the adapter between numeric fields and Rust socket types,
+the concrete driver and sink implementations, system calls, stderr and
+the final write and process exit remain trusted. Address order must
+correspond to the voter identities in the execution. The administrative
+commands `init`, `serve` and `worker` have separate argument handling.
 
 ### Byte codecs and RPCs
 
@@ -379,10 +415,15 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs 21 Rust tests and 14 local process scenarios.
+toolchains. `--runtime-only` runs 25 Rust tests and 14 local process scenarios.
 The CLI loopback scenario checks exact request bytes, output and exit codes.
 Parser tests cover every truncation of representative rows, every opcode,
 numeric limits, malformed separators, wrong keys and trailing data.
+Endpoint tests compare the parser with Rust socket addresses, vary the
+position and size of IPv6 gaps, and check malformed literals, scope IDs,
+port overflow and duplicate peers. Output tests compare exact bytes and
+exit codes across numeric boundaries. Seventeen additional mutations
+exercise endpoint decoding, routing, dispatch, invocation and printing.
 Twelve parser mutations change arity, retry selection, opcode, decimal
 arithmetic, overflow checks, key matching, allowed reply kinds, length,
 status order, newline handling and empty input.

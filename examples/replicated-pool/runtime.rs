@@ -607,3 +607,157 @@ fn client_status() {
         assert!(response(bad.as_bytes(), 10, 0).is_none());
     }
 }
+
+fn parsed_address(s: &str) -> Option<std::net::SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+    match cli::dispatch(b"status", 3, s.as_bytes(), b"", b"")? {
+        cli::Plan::Once(a, 10, 0, 0) => Some(if a.v6 {
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(a.bits),
+                a.port,
+                0,
+                a.scope,
+            ))
+        } else {
+            SocketAddr::new(Ipv4Addr::from(a.bits as u32).into(), a.port)
+        }),
+        _ => panic!("status routed as a data command"),
+    }
+}
+
+#[test]
+fn endpoint_agreement() {
+    for host in [
+        "0.0.0.0",
+        "1.2.3.4",
+        "255.255.255.255",
+        "[::]",
+        "[::1]",
+        "[fAbC::1234]",
+        "[1:2:3:4:5:6:7:8]",
+        "[1:2:3:4:5:6:7::]",
+        "[::ffff:192.0.2.1]",
+        "[fe80::1%4294967295]",
+        "[::127.0.0.1%23]",
+        "[1:2:3:4:5:6:255.255.255.255]",
+    ] {
+        for port in ["0", "1", "00042", "65535"] {
+            let addr = format!("{host}:{port}");
+            assert_eq!(parsed_address(&addr), Some(addr.parse().unwrap()), "{addr}");
+        }
+    }
+    for n in 0..=255 {
+        let s = format!("{n}.0.1.255:42");
+        assert_eq!(parsed_address(&s), Some(s.parse().unwrap()));
+    }
+    for left in 0..=8 {
+        for right in 0..=8 {
+            let s = format!(
+                "[{}::{}]:42",
+                vec!["abc"; left].join(":"),
+                vec!["1"; right].join(":")
+            );
+            assert_eq!(parsed_address(&s), s.parse().ok(), "{s}");
+        }
+    }
+}
+
+#[test]
+fn reject_bad_endpoints() {
+    for s in [
+        "",
+        "127.0.0.1",
+        "127.0.0:1",
+        "1.2.3.4.5:6",
+        "01.2.3.4:1",
+        "256.1.2.3:4",
+        "1.2.3.4:65536",
+        "1.2.3.4:+1",
+        "1.2.3.4:1\0",
+        "1.2.3.4:1,",
+        "localhost:1",
+        "[:::1]:2",
+        "[::1::]:1",
+        "[1:2:3]:1",
+        "[::gg]:1",
+        "[::12345]:2",
+        "[::1%]:1",
+        "[::1%4294967296]:1",
+        "[::1%en0]:1",
+        "[::1]1",
+        "::1:1",
+        "[::1]:",
+        "[::1]:1 ",
+        "[::1.2.3.4:1]:2",
+        "[1:2:3:4:5:6:7:1.2.3.4]:2",
+        "[1:2:3:4:5:6::1.2.3.4]:2",
+    ] {
+        assert!(parsed_address(s).is_none(), "{s:?}");
+    }
+}
+
+#[test]
+fn dispatch_routes() {
+    for s in [
+        "1.2.3.4:1",
+        "1.2.3.4:1,1.2.3.4:2",
+        "[::1]:1,[0:0:0:0:0:0:0:1]:01,[::2]:1",
+        "[::1]:2,[::2]:2,[::1]:2",
+        "[::1]:1,[::2]:1,[::2]:1",
+        "[::1]:1,[::2]:1,[::3]:0",
+        "[::]:1,[::2]:1,[::3]:1",
+        "[::1]:1,[::2]:1,[::3]:1,[::4]:1",
+    ] {
+        assert!(cli::peers(s.as_bytes()).is_none(), "{s}");
+    }
+    let group = b"127.0.0.1:1,[fe80::1%23]:2,[fe80::1%24]:3";
+    assert!(cli::dispatch(b"get", 4, group, b"7", b"").is_none());
+    for (word, n, v) in [("retry-get", 4, None), ("retry-submit", 5, Some(9))] {
+        let Some(cli::Plan::Retry(g, 7, cmd)) =
+            cli::dispatch(word.as_bytes(), n, group, b"7", b"9")
+        else {
+            panic!()
+        };
+        assert_eq!(cmd, v);
+        for i in 0..=255 {
+            assert_eq!(
+                cli::route(g, i).map(|a| (a.port, a.scope)),
+                match i {
+                    0 => Some((1, 0)),
+                    1 => Some((2, 23)),
+                    2 => Some((3, 24)),
+                    _ => None,
+                }
+            );
+        }
+    }
+}
+
+struct Capture(Vec<u8>);
+impl cli::Sink for Capture {
+    fn byte(&mut self, b: u8) {
+        self.0.push(b)
+    }
+}
+#[test]
+fn output_bytes() {
+    use cli::Response::*;
+    for n in [0, 1, 9, 10, 99, 100, 1000, u32::MAX as u64, u64::MAX] {
+        for d in [false, true] {
+            let k = n as u32;
+            let role = if d { "leader" } else { "follower" };
+            for (r, code, msg) in [
+                (Status(d, n, n, 1), 0, format!("{role} {n} {n} 1\n")),
+                (Found(k, 2, 3, d), 0, format!("OK {k} 2 3 {d}\n")),
+                (NoQuorum, 3, "NO_QUORUM\n".into()),
+                (Absent, 0, "ABSENT\n".into()),
+            ] {
+                let mut out = Capture(vec![]);
+                assert_eq!(cli::display(&mut out, r), code);
+                assert_eq!(out.0, msg.as_bytes());
+                cli::stored(&mut out, k, 7);
+                assert_eq!(out.0, format!("{msg}STORED {k} 7\n").as_bytes());
+            }
+        }
+    }
+}

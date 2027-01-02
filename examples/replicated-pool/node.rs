@@ -418,14 +418,31 @@ fn client_rpc(addr: SocketAddr, op: u8, key: u32, value: u32) -> io::Result<cli:
     cli::response(&receive(&mut s, 256)?, op, key).ok_or_else(invalid)
 }
 
-struct Routes(Peers);
+fn socket_addr(a: cli::Address) -> SocketAddr {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
+    if a.v6 {
+        SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from(a.bits),
+            a.port,
+            0,
+            a.scope,
+        ))
+    } else {
+        SocketAddr::new(Ipv4Addr::from(a.bits as u32).into(), a.port)
+    }
+}
+
+struct Routes(cli::Group);
 impl retry::Exchange for Routes {
     fn attempt(&mut self, peer: u8, key: u32, submit: Option<u32>) -> retry::Reply {
         if peer == 2 {
             thread::sleep(Duration::from_millis(60));
         }
         let (op, id, v) = cli::fields(key, submit);
-        match client_rpc(self.0[peer as usize], op, id, v) {
+        let Some(addr) = cli::route(self.0, peer) else {
+            return retry::Reply::Pending;
+        };
+        match client_rpc(socket_addr(addr), op, id, v) {
             Ok(cli::Response::Found(i, x, t, d)) => retry::Reply::Found(i, x, t, d),
             Ok(cli::Response::Absent) => retry::Reply::Absent,
             _ => retry::Reply::Pending,
@@ -440,54 +457,51 @@ fn usage() -> io::Error {
     )
 }
 
-fn run_client(endpoint: &str, req: cli::Request) -> io::Result<()> {
-    let (again, key, submit) = match req {
-        cli::Request::Get(r, k) => (r, k, None),
-        cli::Request::Submit(r, k, v) => (r, k, Some(v)),
-        cli::Request::Status => (false, 0, None),
-    };
-    if again {
-        let peers: Peers = endpoint
-            .split(',')
-            .map(str::parse::<SocketAddr>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| usage())?
-            .try_into()
-            .map_err(|_| usage())?;
-        if peers
-            .iter()
-            .enumerate()
-            .any(|(i, a)| a.port() == 0 || a.ip().is_unspecified() || peers[..i].contains(a))
-        {
-            return Err(usage());
-        }
-        match retry::run(&mut Routes(peers), key, submit) {
-            retry::Output::Stored(id, v) => println!("STORED {id} {v}"),
-            retry::Output::Absent => println!("ABSENT"),
-            retry::Output::Row(id, v, t, d) => println!("OK {id} {v} {t} {d}"),
-        }
-        return Ok(());
+impl cli::Sink for Vec<u8> {
+    fn byte(&mut self, b: u8) {
+        self.push(b)
     }
-    let (op, id, v) = match req {
-        cli::Request::Status => (STATUS, 0, 0),
-        _ => cli::fields(key, submit),
-    };
-    match client_rpc(endpoint.parse().map_err(|_| usage())?, op, id, v)? {
-        cli::Response::Found(i, x, t, d) => println!("OK {i} {x} {t} {d}"),
-        cli::Response::Absent => println!("ABSENT"),
-        cli::Response::NoQuorum => {
-            println!("NO_QUORUM");
-            std::process::exit(3)
+}
+
+struct ClientDriver(Option<io::Error>);
+impl cli::Driver for ClientDriver {
+    fn once(&mut self, a: cli::Address, op: u8, k: u32, v: u32) -> Option<cli::Response> {
+        match client_rpc(socket_addr(a), op, k, v) {
+            Ok(reply) => Some(reply),
+            Err(e) => {
+                self.0 = Some(e);
+                None
+            }
         }
-        cli::Response::Status(leader, h, l, n) => {
-            println!("{} {h} {l} {n}", if leader { "leader" } else { "follower" })
+    }
+    fn retry(&mut self, g: cli::Group, k: u32, v: Option<u32>) -> cli::Completed {
+        match retry::run(&mut Routes(g), k, v) {
+            retry::Output::Stored(i, x) => cli::Completed::Stored(i, x),
+            retry::Output::Absent => cli::Completed::Absent,
+            retry::Output::Row(i, x, t, d) => cli::Completed::Row(i, x, t, d),
         }
+    }
+}
+
+fn run_client(plan: Option<cli::Plan>) -> io::Result<()> {
+    use std::io::Write;
+    let mut driver = ClientDriver(None);
+    let mut bytes = Vec::new();
+    let code = cli::invoke(&mut driver, &mut bytes, plan);
+    if code == 1 {
+        return Err(driver.0.unwrap_or_else(usage));
+    }
+    io::stdout().lock().write_all(&bytes)?;
+    if code != 0 {
+        std::process::exit(code.into())
     }
     Ok(())
 }
 
 pub fn start() -> io::Result<()> {
-    let a: Vec<_> = env::args().collect();
+    let a: Vec<_> = env::args_os()
+        .map(|s| s.into_string().map_err(|_| usage()))
+        .collect::<io::Result<_>>()?;
     match a.get(1).map(String::as_str) {
         Some("worker") => {
             let peers = group(&a[3]);
@@ -558,8 +572,8 @@ pub fn start() -> io::Result<()> {
         }
         _ => {
             let token = |i: usize| a.get(i).map(String::as_bytes).unwrap_or(&[]);
-            let req = cli::request(token(1), a.len(), token(3), token(4)).ok_or_else(usage)?;
-            run_client(&a[2], req)
+            let req = cli::dispatch(token(1), a.len(), token(2), token(3), token(4));
+            run_client(req)
         }
     }
 }

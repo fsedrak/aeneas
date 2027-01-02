@@ -490,7 +490,7 @@ def cli_cases():
                     conn.sendall(line)
                 out,err=p.communicate(timeout=6)
                 assert (p.returncode,out)==(code,line if code!=1 else b""),(args,out,err)
-        for args in [[],["status"],["submit",endpoint,"1"],["get",endpoint,"4294967296"],
+        for args in [[],[b"\xff"],["status"],["submit",endpoint,"1"],["get",endpoint,"4294967296"],
                      ["get","bad","0"],["retry-get",",".join([endpoint]*3),"2"]]:
             p=subprocess.run([BIN,*args],capture_output=True,timeout=3)
             assert p.returncode==1 and not p.stdout and b"InvalidInput" in p.stderr

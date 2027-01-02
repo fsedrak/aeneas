@@ -426,4 +426,756 @@ def response
             | none => ok none
             | some t => row t key
 
+/-- [cli::Address]
+    Source: 'cli.rs', lines 211:0-216:1
+    Visibility: public -/
+structure Address where
+  v6 : Bool
+  bits : Std.U128
+  scope : Std.U32
+  port : Std.U16
+
+/-- [cli::{impl core::clone::Clone for cli::Address}::clone]:
+    Source: 'cli.rs', lines 210:9-210:14
+    Visibility: public -/
+def Address.Insts.CoreCloneClone.clone (self : Address) : Result Address := do
+  ok self
+
+/-- Trait implementation: [cli::{impl core::clone::Clone for cli::Address}]
+    Source: 'cli.rs', lines 210:9-210:14 -/
+@[reducible]
+def Address.Insts.CoreCloneClone : core.clone.Clone Address := {
+  clone := Address.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [cli::{impl core::marker::Copy for cli::Address}]
+    Source: 'cli.rs', lines 210:16-210:20 -/
+@[reducible]
+def Address.Insts.CoreMarkerCopy : core.marker.Copy Address := {
+  cloneInst := Address.Insts.CoreCloneClone
+}
+
+/-- [cli::starts]:
+    Source: 'cli.rs', lines 232:0-237:1 -/
+def starts (s : Slice Std.U8) (b : Std.U8) : Result Bool := do
+  let o ← pop s
+  match o with
+  | none => ok false
+  | some p => let (x, _) := p
+              ok (x = b)
+
+/-- [cli::octet]:
+    Source: 'cli.rs', lines 218:0-231:1 -/
+def octet
+  (s : Slice Std.U8) («end» : Std.U8) :
+  Result (Option (Std.U8 × (Slice Std.U8)))
+  := do
+  let o ← number s «end»
+  match o with
+  | none => ok none
+  | some p =>
+    let (n, t) := p
+    if n > 255#u64
+    then ok none
+    else
+      let s1 ← lift (Array.to_slice (Array.make 1#usize [ 48#u8 ]))
+      let o1 ← strip s s1
+      match o1 with
+      | none => let i ← lift (UScalar.cast .U8 n)
+                ok (some (i, t))
+      | some u =>
+        let b ← starts u «end»
+        if b
+        then let i ← lift (UScalar.cast .U8 n)
+             ok (some (i, t))
+        else ok none
+
+/-- [cli::ipv4]:
+    Source: 'cli.rs', lines 238:0-252:1 -/
+def ipv4
+  (s : Slice Std.U8) («end» : Std.U8) :
+  Result (Option (Std.U32 × (Slice Std.U8)))
+  := do
+  let o ← octet s 46#u8
+  match o with
+  | none => ok none
+  | some p =>
+    let (a, s1) := p
+    let o1 ← octet s1 46#u8
+    match o1 with
+    | none => ok none
+    | some p1 =>
+      let (b, s2) := p1
+      let o2 ← octet s2 46#u8
+      match o2 with
+      | none => ok none
+      | some p2 =>
+        let (c, s3) := p2
+        let o3 ← octet s3 «end»
+        match o3 with
+        | none => ok none
+        | some p3 =>
+          let (d, s4) := p3
+          let i ←
+            lift (core.num.U32.from_be_bytes
+              (Array.make 4#usize [ a, b, c, d ]))
+          ok (some (i, s4))
+
+/-- [cli::hex]:
+    Source: 'cli.rs', lines 254:0-263:1 -/
+def hex (b : Std.U8) : Result (Option Std.U16) := do
+  if (b >= 48#u8) && (b <= 57#u8)
+  then
+    let i ← lift (b &&& 15#u8)
+    let i1 ← lift (UScalar.cast .U16 i)
+    ok (some i1)
+  else
+    let c ← lift (b ||| 32#u8)
+    if (c >= 97#u8) && (c <= 102#u8)
+    then
+      let i ← lift (c &&& 15#u8)
+      let i1 ← lift (UScalar.cast .U16 i)
+      let i2 ← i1 + 9#u16
+      ok (some i2)
+    else ok none
+
+/-- [cli::extend]:
+    Source: 'cli.rs', lines 264:0-268:1 -/
+def extend
+  (n : Std.U16) (s : Slice Std.U8) : Result (Std.U16 × (Slice Std.U8)) := do
+  let o ← pop s
+  match o with
+  | none => ok (n, s)
+  | some p =>
+    let (b, t) := p
+    let o1 ← hex b
+    match o1 with
+    | none => ok (n, s)
+    | some x => let i ← n <<< 4#i32
+                let i1 ← lift (i ||| x)
+                ok (i1, t)
+
+/-- [cli::hextet]:
+    Source: 'cli.rs', lines 269:0-275:1 -/
+def hextet
+  (s : Slice Std.U8) : Result (Option (Std.U16 × (Slice Std.U8))) := do
+  let o ← pop s
+  match o with
+  | none => ok none
+  | some p =>
+    let (b, t) := p
+    let o1 ← hex b
+    match o1 with
+    | none => ok none
+    | some n =>
+      let (n1, t1) ← extend n t
+      let (n2, t2) ← extend n1 t1
+      let (i, s1) ← extend n2 t2
+      ok (some (i, s1))
+
+/-- [cli::Mode]
+    Source: 'cli.rs', lines 279:0-284:1 -/
+@[discriminant isize]
+inductive Mode where
+| First : Mode
+| Next : Mode
+| Low : Std.U16 → Mode
+| Finished : Mode
+
+/-- [cli::State]
+    Source: 'cli.rs', lines 285:0-291:1 -/
+structure State where
+  left : Std.U128
+  right : Std.U128
+  gap : Bool
+  mode : Mode
+  s : Slice Std.U8
+
+/-- [cli::put]:
+    Source: 'cli.rs', lines 292:0-310:1 -/
+def put
+  (l : Std.U128) (r : Std.U128) (gap : Bool) (x : Std.U16) (m : Mode)
+  (s : Slice Std.U8) :
+  Result State
+  := do
+  if gap
+  then
+    let i ← l <<< 16#i32
+    let i1 ← r <<< 16#i32
+    let i2 ← lift (UScalar.cast .U128 x)
+    let i3 ← lift (i1 ||| i2)
+    ok { left := i, right := i3, gap, mode := m, s }
+  else
+    let i ← l <<< 16#i32
+    let i1 ← lift (UScalar.cast .U128 x)
+    let i2 ← lift (i ||| i1)
+    ok { left := i2, right := r, gap, mode := m, s }
+
+/-- [cli::component]:
+    Source: 'cli.rs', lines 311:0-320:1 -/
+def component
+  (l : Std.U128) (r : Std.U128) (gap : Bool) (s : Slice Std.U8) (stop : Std.U8)
+  :
+  Result (Option State)
+  := do
+  let o ← hextet s
+  match o with
+  | none => ok none
+  | some p =>
+    let (x, t) := p
+    let b ← starts t 46#u8
+    if b
+    then
+      let o1 ← ipv4 s stop
+      match o1 with
+      | none => ok none
+      | some p1 =>
+        let (v, u) := p1
+        let i ← v >>> 16#i32
+        let i1 ← lift (UScalar.cast .U16 i)
+        let i2 ← lift (UScalar.cast .U16 v)
+        let s1 ← put l r gap i1 (Mode.Low i2) u
+        ok (some s1)
+    else let s1 ← put l r gap x Mode.Next t
+         ok (some s1)
+
+/-- [cli::double]:
+    Source: 'cli.rs', lines 321:0-324:1 -/
+def double (s : Slice Std.U8) : Result (Option (Slice Std.U8)) := do
+  let s1 ← lift (Array.to_slice (Array.make 1#usize [ 58#u8 ]))
+  let o ← strip s s1
+  match o with
+  | none => ok none
+  | some t =>
+    let s2 ← lift (Array.to_slice (Array.make 1#usize [ 58#u8 ]))
+    strip t s2
+
+/-- [cli::slot]:
+    Source: 'cli.rs', lines 325:0-380:1 -/
+def slot (st : Option State) (stop : Std.U8) : Result (Option State) := do
+  match st with
+  | none => ok none
+  | some s =>
+    match s.mode with
+    | Mode.First =>
+      if s.gap
+      then
+        let b ← starts s.s stop
+        if b
+        then
+          let i ← s.left <<< 16#i32
+          ok (some { s with left := i, mode := Mode.Next })
+        else
+          if s.gap
+          then component s.left s.right s.gap s.s stop
+          else
+            let o ← double s.s
+            match o with
+            | none => component s.left s.right s.gap s.s stop
+            | some t =>
+              let i ← s.left <<< 16#i32
+              ok (some { s with left := i, gap := true, s := t })
+      else
+        if s.gap
+        then component s.left s.right s.gap s.s stop
+        else
+          let o ← double s.s
+          match o with
+          | none => component s.left s.right s.gap s.s stop
+          | some t =>
+            let i ← s.left <<< 16#i32
+            ok (some { s with left := i, gap := true, s := t })
+    | Mode.Next =>
+      if s.gap
+      then
+        let b ← starts s.s stop
+        if b
+        then let i ← s.left <<< 16#i32
+             ok (some { s with left := i })
+        else
+          if s.gap
+          then
+            let s1 ← lift (Array.to_slice (Array.make 1#usize [ 58#u8 ]))
+            let o ← strip s.s s1
+            match o with
+            | none => ok none
+            | some t => component s.left s.right s.gap t stop
+          else
+            let o ← double s.s
+            match o with
+            | none =>
+              let s1 ← lift (Array.to_slice (Array.make 1#usize [ 58#u8 ]))
+              let o1 ← strip s.s s1
+              match o1 with
+              | none => ok none
+              | some t => component s.left s.right s.gap t stop
+            | some t =>
+              let i ← s.left <<< 16#i32
+              ok (some
+                { s with left := i, gap := true, mode := Mode.First, s := t })
+      else
+        if s.gap
+        then
+          let s1 ← lift (Array.to_slice (Array.make 1#usize [ 58#u8 ]))
+          let o ← strip s.s s1
+          match o with
+          | none => ok none
+          | some t => component s.left s.right s.gap t stop
+        else
+          let o ← double s.s
+          match o with
+          | none =>
+            let s1 ← lift (Array.to_slice (Array.make 1#usize [ 58#u8 ]))
+            let o1 ← strip s.s s1
+            match o1 with
+            | none => ok none
+            | some t => component s.left s.right s.gap t stop
+          | some t =>
+            let i ← s.left <<< 16#i32
+            ok (some
+              { s with left := i, gap := true, mode := Mode.First, s := t })
+    | Mode.Low x =>
+      let s1 ← put s.left s.right s.gap x Mode.Finished s.s
+      ok (some s1)
+    | Mode.Finished =>
+      if s.gap
+      then let i ← s.left <<< 16#i32
+           ok (some { s with left := i })
+      else ok none
+
+/-- [cli::ipv6]:
+    Source: 'cli.rs', lines 381:0-404:1 -/
+def ipv6
+  (s : Slice Std.U8) (stop : Std.U8) :
+  Result (Option (Std.U128 × (Slice Std.U8)))
+  := do
+  let o ←
+    slot (some
+      { left := 0#u128, right := 0#u128, gap := false, mode := Mode.First, s })
+      stop
+  let a ← slot o stop
+  let o1 ← slot a stop
+  let a1 ← slot o1 stop
+  let o2 ← slot a1 stop
+  let a2 ← slot o2 stop
+  let o3 ← slot a2 stop
+  let o4 ← slot o3 stop
+  match o4 with
+  | none => ok none
+  | some s1 =>
+    let v ← lift (s1.left ||| s1.right)
+    match s1.mode with
+    | Mode.First =>
+      let o5 ← pop s1.s
+      match o5 with
+      | none => ok none
+      | some p =>
+        let (b, t) := p
+        if b = stop
+        then ok (some (v, t))
+        else ok none
+    | Mode.Next =>
+      let o5 ← pop s1.s
+      match o5 with
+      | none => ok none
+      | some p =>
+        let (b, t) := p
+        if b = stop
+        then ok (some (v, t))
+        else ok none
+    | Mode.Low _ => ok none
+    | Mode.Finished => ok (some (v, s1.s))
+
+/-- [cli::host]:
+    Source: 'cli.rs', lines 405:0-424:1 -/
+def host
+  (s : Slice Std.U8) :
+  Result (Option (Bool × Std.U128 × Std.U32 × (Slice Std.U8)))
+  := do
+  let s1 ← lift (Array.to_slice (Array.make 1#usize [ 91#u8 ]))
+  let o ← strip s s1
+  match o with
+  | none =>
+    let o1 ← ipv4 s 58#u8
+    match o1 with
+    | none => ok none
+    | some p =>
+      let (v, u) := p
+      let i ← lift (UScalar.cast .U128 v)
+      ok (some (false, i, 0#u32, u))
+  | some t =>
+    let o1 ← ipv6 t 93#u8
+    match o1 with
+    | none =>
+      let o2 ← ipv6 t 37#u8
+      match o2 with
+      | none => ok none
+      | some p =>
+        let (v, u) := p
+        let o3 ← small u 93#u8
+        match o3 with
+        | none => ok none
+        | some p1 =>
+          let (scope, u1) := p1
+          let s2 ← lift (Array.to_slice (Array.make 1#usize [ 58#u8 ]))
+          let o4 ← strip u1 s2
+          match o4 with
+          | none => ok none
+          | some w => ok (some (true, v, scope, w))
+    | some p =>
+      let (v, u) := p
+      let s2 ← lift (Array.to_slice (Array.make 1#usize [ 58#u8 ]))
+      let o2 ← strip u s2
+      match o2 with
+      | none => ok none
+      | some w => ok (some (true, v, 0#u32, w))
+
+/-- [cli::endpoint]:
+    Source: 'cli.rs', lines 425:0-444:1 -/
+def endpoint
+  (s : Slice Std.U8) («end» : Std.U8) :
+  Result (Option (Address × (Slice Std.U8)))
+  := do
+  let o ← host s
+  match o with
+  | none => ok none
+  | some t =>
+    let (v6, bits, scope, t1) := t
+    let o1 ← number t1 «end»
+    match o1 with
+    | none => ok none
+    | some p =>
+      let (port, u) := p
+      if port > 65535#u64
+      then ok none
+      else
+        let i ← lift (UScalar.cast .U16 port)
+        ok (some ({ v6, bits, scope, port := i }, u))
+
+/-- [cli::same]:
+    Source: 'cli.rs', lines 445:0-447:1 -/
+def same (a : Address) (b : Address) : Result Bool := do
+  ok ((((a.v6 = b.v6) && (a.bits = b.bits)) && (a.scope = b.scope)) && (
+    a.port = b.port))
+
+/-- [cli::usable]:
+    Source: 'cli.rs', lines 448:0-450:1 -/
+def usable (a : Address) : Result Bool := do
+  ok ((a.bits != 0#u128) && (a.port != 0#u16))
+
+/-- [cli::peers]:
+    Source: 'cli.rs', lines 452:0-469:1
+    Visibility: public -/
+def peers
+  (s : Slice Std.U8) : Result (Option (Address × Address × Address)) := do
+  let o ← endpoint s 44#u8
+  match o with
+  | none => ok none
+  | some p =>
+    let (a, t) := p
+    let o1 ← endpoint t 44#u8
+    match o1 with
+    | none => ok none
+    | some p1 =>
+      let (b, t1) := p1
+      let o2 ← endpoint t1 0#u8
+      match o2 with
+      | none => ok none
+      | some p2 =>
+        let (c, _) := p2
+        let b1 ← usable a
+        let b2 ← usable b
+        let b3 ← usable c
+        if (b1 && b2) && b3
+        then
+          let b4 ← same a b
+          let b5 ← same a c
+          let b6 ← same b c
+          if (b4 || b5) || b6
+          then ok none
+          else ok (some (a, b, c))
+        else ok none
+
+/-- [cli::route]:
+    Source: 'cli.rs', lines 470:0-477:1
+    Visibility: public -/
+def route
+  (g : (Address × Address × Address)) (i : Std.U8) :
+  Result (Option Address)
+  := do
+  match i with
+  | 0#uscalar => let (a, _, _) := g
+                 ok (some a)
+  | 1#uscalar => let (_, a, _) := g
+                 ok (some a)
+  | 2#uscalar => let (_, _, a) := g
+                 ok (some a)
+  | _ => ok none
+
+/-- [cli::Plan]
+    Source: 'cli.rs', lines 478:0-481:1
+    Visibility: public -/
+@[discriminant isize]
+inductive Plan where
+| Once : Address → Std.U8 → Std.U32 → Std.U32 → Plan
+| Retry :
+  (Address × Address × Address) →
+  Std.U32 →
+  Option Std.U32 →
+  Plan
+
+/-- [cli::data]:
+    Source: 'cli.rs', lines 482:0-492:1 -/
+def data
+  (s : Slice Std.U8) (again : Bool) (k : Std.U32) (v : Option Std.U32) :
+  Result (Option Plan)
+  := do
+  if again
+  then
+    let o ← peers s
+    match o with
+    | none => ok none
+    | some g => ok (some (Plan.Retry g k v))
+  else
+    let o ← endpoint s 0#u8
+    match o with
+    | none => ok none
+    | some p =>
+      let (a, _) := p
+      let (op, id, x) ← fields k v
+      ok (some (Plan.Once a op id x))
+
+/-- [cli::dispatch]:
+    Source: 'cli.rs', lines 493:0-503:1
+    Visibility: public -/
+def dispatch
+  («name» : Slice Std.U8) (argc : Std.Usize) (s : Slice Std.U8)
+  (id : Slice Std.U8) (value : Slice Std.U8) :
+  Result (Option Plan)
+  := do
+  let o ← request «name» argc id value
+  match o with
+  | none => ok none
+  | some r =>
+    match r with
+    | Request.Status =>
+      let o1 ← endpoint s 0#u8
+      match o1 with
+      | none => ok none
+      | some p => let (a, _) := p
+                  ok (some (Plan.Once a 10#u8 0#u32 0#u32))
+    | Request.Get r1 k => data s r1 k none
+    | Request.Submit r1 k v => data s r1 k (some v)
+
+/-- Trait declaration: [cli::Sink]
+    Source: 'cli.rs', lines 505:0-507:1
+    Visibility: public -/
+structure Sink (Self : Type _) where
+  byte : Self → Std.U8 → Result Self
+
+/-- [cli::text]: loop body 0:
+    Source: 'cli.rs', lines 509:4-512:5 -/
+@[rust_loop_body]
+def text_loop.body
+  {T : Type _} (SinkInst : Sink T) (s : Slice Std.U8) (out : T) :
+  Result (ControlFlow ((Slice Std.U8) × T) T)
+  := do
+  let o ← pop s
+  match o with
+  | none => ok (done out)
+  | some p =>
+    let (b, t) := p
+    let out1 ← SinkInst.byte out b
+    ok (cont (t, out1))
+
+/-- [cli::text]: loop 0:
+    Source: 'cli.rs', lines 509:4-512:5 -/
+@[rust_loop]
+def text_loop
+  {T : Type _} (SinkInst : Sink T) (s : Slice Std.U8) (out : T) :
+  Result T
+  := do
+  loop
+    (fun (s1, out1) => text_loop.body SinkInst s1 out1)
+    (s, out)
+
+/-- [cli::text]:
+    Source: 'cli.rs', lines 508:0-513:1 -/
+@[reducible]
+def text
+  {T : Type _} (SinkInst : Sink T) (out : T) (s : Slice Std.U8) :
+  Result T
+  := do
+  text_loop SinkInst s out
+
+/-- [cli::decimal]:
+    Source: 'cli.rs', lines 514:0-519:1 -/
+def decimal
+  {T : Type _} (SinkInst : Sink T) (out : T) (n : Std.U64) : Result T := do
+  let out1 ←
+    if n >= 10#u64
+    then do
+         let i ← n / 10#u64
+         decimal SinkInst out i
+    else ok out
+  let i ← n % 10#u64
+  let i1 ← lift (UScalar.cast .U8 i)
+  let i2 ← 48#u8 + i1
+  SinkInst.byte out1 i2
+partial_fixpoint
+
+/-- [cli::field]:
+    Source: 'cli.rs', lines 520:0-523:1 -/
+def field
+  {T : Type _} (SinkInst : Sink T) (out : T) (n : Std.U64) : Result T := do
+  let out1 ← SinkInst.byte out 32#u8
+  decimal SinkInst out1 n
+
+/-- [cli::row_line]:
+    Source: 'cli.rs', lines 524:0-534:1 -/
+def row_line
+  {T : Type _} (SinkInst : Sink T) (out : T) (k : Std.U32) (v : Std.U32)
+  (g : Std.U32) (d : Bool) :
+  Result T
+  := do
+  let s ← lift (Array.to_slice (Array.make 2#usize [ 79#u8, 75#u8 ]))
+  let out1 ← text SinkInst out s
+  let i ← lift (UScalar.cast .U64 k)
+  let out2 ← field SinkInst out1 i
+  let i1 ← lift (UScalar.cast .U64 v)
+  let out3 ← field SinkInst out2 i1
+  let i2 ← lift (UScalar.cast .U64 g)
+  let out4 ← field SinkInst out3 i2
+  if d
+  then
+    let s1 ←
+      lift (Array.to_slice
+        (Array.make 6#usize [ 32#u8, 116#u8, 114#u8, 117#u8, 101#u8, 10#u8 ]))
+    text SinkInst out4 s1
+  else
+    let s1 ←
+      lift (Array.to_slice
+        (Array.make 7#usize [
+          32#u8, 102#u8, 97#u8, 108#u8, 115#u8, 101#u8, 10#u8
+          ]))
+    text SinkInst out4 s1
+
+/-- [cli::display]:
+    Source: 'cli.rs', lines 535:0-556:1
+    Visibility: public -/
+def display
+  {T : Type _} (SinkInst : Sink T) (out : T) (r : Response) :
+  Result (Std.U8 × T)
+  := do
+  match r with
+  | Response.NoQuorum =>
+    let s ←
+      lift (Array.to_slice
+        (Array.make 10#usize [
+          78#u8, 79#u8, 95#u8, 81#u8, 85#u8, 79#u8, 82#u8, 85#u8, 77#u8, 10#u8
+          ]))
+    let out1 ← text SinkInst out s
+    ok (3#u8, out1)
+  | Response.Absent =>
+    let s ←
+      lift (Array.to_slice
+        (Array.make 7#usize [
+          65#u8, 66#u8, 83#u8, 69#u8, 78#u8, 84#u8, 10#u8
+          ]))
+    let out1 ← text SinkInst out s
+    ok (0#u8, out1)
+  | Response.Found k v g d =>
+    let out1 ← row_line SinkInst out k v g d
+    ok (0#u8, out1)
+  | Response.Status leader h l n =>
+    let out1 ←
+      if leader
+      then
+        do
+        let s ←
+          lift (Array.to_slice
+            (Array.make 6#usize [
+              108#u8, 101#u8, 97#u8, 100#u8, 101#u8, 114#u8
+              ]))
+        text SinkInst out s
+      else
+        do
+        let s ←
+          lift (Array.to_slice
+            (Array.make 8#usize [
+              102#u8, 111#u8, 108#u8, 108#u8, 111#u8, 119#u8, 101#u8, 114#u8
+              ]))
+        text SinkInst out s
+    let out2 ← field SinkInst out1 h
+    let out3 ← field SinkInst out2 l
+    let out4 ← field SinkInst out3 n
+    let out5 ← SinkInst.byte out4 10#u8
+    ok (0#u8, out5)
+
+/-- [cli::stored]:
+    Source: 'cli.rs', lines 557:0-562:1
+    Visibility: public -/
+def stored
+  {T : Type _} (SinkInst : Sink T) (out : T) (k : Std.U32) (v : Std.U32) :
+  Result T
+  := do
+  let s ←
+    lift (Array.to_slice
+      (Array.make 6#usize [ 83#u8, 84#u8, 79#u8, 82#u8, 69#u8, 68#u8 ]))
+  let out1 ← text SinkInst out s
+  let i ← lift (UScalar.cast .U64 k)
+  let out2 ← field SinkInst out1 i
+  let i1 ← lift (UScalar.cast .U64 v)
+  let out3 ← field SinkInst out2 i1
+  SinkInst.byte out3 10#u8
+
+/-- [cli::Completed]
+    Source: 'cli.rs', lines 566:0-570:1
+    Visibility: public -/
+@[discriminant isize]
+inductive Completed where
+| Stored : Std.U32 → Std.U32 → Completed
+| Absent : Completed
+| Row : Std.U32 → Std.U32 → Std.U32 → Bool → Completed
+
+/-- Trait declaration: [cli::Driver]
+    Source: 'cli.rs', lines 571:0-574:1
+    Visibility: public -/
+structure Driver (Self : Type _) where
+  once : Self → Address → Std.U8 → Std.U32 → Std.U32 → Result
+    ((Option Response) × Self)
+  retry : Self → (Address × Address × Address) → Std.U32 → Option
+    Std.U32 → Result (Completed × Self)
+
+/-- [cli::invoke]:
+    Source: 'cli.rs', lines 575:0-591:1
+    Visibility: public -/
+def invoke
+  {D : Type _} {B : Type _} (DriverInst : Driver D) (SinkInst : Sink B)
+  (d : D) (out : B) (plan : Option Plan) :
+  Result (Std.U8 × D × B)
+  := do
+  match plan with
+  | none => ok (1#u8, d, out)
+  | some p =>
+    match p with
+    | Plan.Once a op k v =>
+      let (o, d1) ← DriverInst.once d a op k v
+      match o with
+      | none => ok (1#u8, d1, out)
+      | some r => let (i, out1) ← display SinkInst out r
+                  ok (i, d1, out1)
+    | Plan.Retry g k v =>
+      let (c, d1) ← DriverInst.retry d g k v
+      match c with
+      | Completed.Stored i x =>
+        let out1 ← stored SinkInst out i x
+        ok (0#u8, d1, out1)
+      | Completed.Absent =>
+        let (i, out1) ← display SinkInst out Response.Absent
+        ok (i, d1, out1)
+      | Completed.Row i x t f =>
+        let (i1, out1) ← display SinkInst out (Response.Found i x t f)
+        ok (i1, d1, out1)
+
 end cli
