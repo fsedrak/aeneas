@@ -1,5 +1,7 @@
 # A blocking Rust worker pool
 
+For worker panics, retries and duplicate suppression see the [supervised pool](../recovery-pool).
+
 [stream.rs](stream.rs) is the A6 and A7 example. The parent starts a
 runtime-sized set of reusable workers, sends a finite input one ticket
 at a time, closes the queue, joins every thread and returns the completion

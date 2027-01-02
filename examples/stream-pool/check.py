@@ -1,77 +1,22 @@
-"""Compile each case through rustc and Charon before testing native lowering."""
-import os
+"""Semantic mutations and positive variants of the pool."""
+from functools import partial
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from llbc_fixture import renumber
+import pool_fixture
 
-ROOT = HERE.parents[1]
-LEAN = ROOT / "backends/lean"
-MOD = Path("Aeneas/Concurrent")
-BIN = ROOT / "src/_build/default/main.exe"
 SRC = (HERE / "stream.rs").read_text()
-
-
-def run(folder, *cmd, error=None, env=None):
-    result = subprocess.run(cmd, cwd=folder, env=env, timeout=120, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if error is None and result.returncode == 0:
-        return
-    if error and result.returncode and error in result.stdout:
-        return
-    raise RuntimeError(f"{folder.name}: {cmd} expected {error!r}\n{result.stdout}")
+extract = partial(pool_fixture.extract, suite="Stream")
+verify = partial(pool_fixture.verify, suite="Stream")
 
 
 def change(a, b):
     if SRC.count(a) != 1:
         raise ValueError(a)
     return SRC.replace(a, b)
-
-
-def extract(base, name, src, reject=False):
-    path = base / name
-    dest = path / MOD
-    dest.mkdir(parents=True)
-    (path / "stream.rs").write_text(src)
-    run(path, "charon", "rustc", "--preset=aeneas", "--no-dedup-serialized-ast",
-        "--dest-file=input.llbc", "--", "--crate-type", "lib", "--edition", "2021", "stream.rs")
-    if name == "renumber":
-        renumber(path / "input.llbc")
-    run(path, BIN, "-backend", "lean", "-concurrent-pool", "input.llbc", "-dest", dest,
-        error="LLBC" if reject else None)
-    if reject:
-        if list(dest.glob("*.lean")):
-            raise RuntimeError("Rejected crate produced output")
-        print("Rejected", name)
-        return
-    run(path, "diff", "-u", LEAN / MOD / "StreamProgram.lean", dest / "StreamProgram.lean")
-    if name != "bad_process":
-        run(path, "diff", "-u", LEAN / MOD / "StreamProcess.lean", dest / "StreamProcess.lean")
-    print("Extracted", name)
-    return path
-
-
-def verify(path, negative=False):
-    # Use the generated modules, never a cached copy of either.
-    lib = LEAN / ".lake/build/lib/lean"
-    for pattern in ("Aeneas.*", "Aeneas/*", "Aeneas/Concurrent/*"):
-        for item in lib.glob(pattern):
-            out = path / item.relative_to(lib)
-            if not item.name.startswith("Stream") and not out.exists():
-                out.symlink_to(item)
-    env = dict(os.environ, LEAN_PATH=str(path) + os.pathsep + os.environ["LEAN_PATH"])
-    proof = MOD / "StreamEndToEnd.lean"
-    (path / proof).write_bytes((LEAN / proof).read_bytes())
-    for name in ("StreamProcess", "StreamProgram", "StreamEndToEnd"):
-        file = MOD / (name + ".lean")
-        fail = negative and file == proof
-        run(path, "lean", "-DwarningAsError=true", "-o", file.with_suffix(".olean"), file,
-            env=env, error="unsolved goals" if fail else None)
-    print("Changed worker broke correspondence" if negative else "Verified regenerated Lean modules")
 
 
 def check(base):

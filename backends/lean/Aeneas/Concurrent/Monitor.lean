@@ -11,6 +11,7 @@ inductive Op where
   | jobs | send | close | handles | join | unwrap | unique | report
   | lock | waitFull | waitEmptyOpen | enqueue | dequeue | broadcast
   | unlock | seal | receive | process | complete
+  | distinct | recover
   deriving DecidableEq
 
 structure Program where

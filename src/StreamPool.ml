@@ -38,6 +38,20 @@ type value =
   | Open
   | Full
   | Block
+  | RawJobs
+  | Seen
+  | Key
+  | Fresh
+  | Budget
+  | First
+  | Inclusive
+  | Attempt
+  | Child
+  | Joined
+  | Allowed
+  | Payload
+  | Success
+  | Exhausted
   | Dead
 
 let state = Product [ Queue; Closed; Vector ]
@@ -45,14 +59,20 @@ let shared = Product [ Lock; Cv ]
 let unit_value = Product []
 let cv = "std::sync::poison::condvar::"
 
-let applies c =
+let has_entry c name =
   List.exists
     (fun (f : fun_decl) ->
-      f.item_meta.is_local && path f = c.name ^ "::run_stream")
+      f.item_meta.is_local && path f = c.name ^ "::" ^ name)
     (functions c)
 
+let applies c = has_entry c "run_stream" || has_entry c "run_recovery"
+
 let project (c : crate) =
-  let root = find c "run_stream" and process = find c "process" in
+  let recovery = has_entry c "run_recovery" in
+  if recovery && has_entry c "run_stream" then
+    raise (Unsupported "concurrent LLBC: ambiguous pool entry");
+  let root = find c (if recovery then "run_recovery" else "run_stream")
+  and process = find c "process" in
   let usize = TScalar (TInteger (Unsigned Usize)) in
   (match root.signature.inputs with
   | [ a; b; TAdt t ]
@@ -60,9 +80,12 @@ let project (c : crate) =
          && type_path c t.id = "alloc::collections::vec_deque::VecDeque"
          &&
          match t.generics.types with
-         | TScalar (TInteger (Unsigned U32)) :: _ -> true
+         | TScalar (TInteger (Unsigned U32)) :: _ -> not recovery
+         | TAdt job :: _ when recovery && is_tuple c job.id ->
+             job.generics.types
+             = List.init 4 (fun _ -> TScalar (TInteger (Unsigned U32)))
          | _ -> false -> ()
-  | _ -> reject root.item_meta.span "expected two sizes and VecDeque<u32>");
+  | _ -> reject root.item_meta.span "expected two sizes and a ticket deque");
   let rec lower (f : fun_decl) inputs expected =
     let env = Hashtbl.create 32 and effects = ref [] in
     let issue op = effects := op :: !effects in
@@ -78,6 +101,10 @@ let project (c : crate) =
       | PlaceProjection (p, Field (variant, i)) -> (
           let index = FieldId.to_int i in
           match (get p, variant) with
+          | Item, None when recovery && index = 0 -> Key
+          | Item, None when recovery && index = 3 -> Budget
+          | Joined, Some tag when index = 0 && VariantId.to_int tag = 0 ->
+              Payload
           | Product xs, None -> (
               match List.nth_opt xs index with
               | Some x -> x
@@ -104,6 +131,8 @@ let project (c : crate) =
       | Constant { kind = CBool b; _ } -> Bit b
       | Constant { kind = CInteger (UnsignedInteger (Usize, x)); _ }
         when Z.equal x Z.zero -> Zero
+      | Constant { kind = CInteger (UnsignedInteger (U32, x)); _ }
+        when recovery && Z.equal x Z.zero -> First
       | _ -> bad "operand"
     in
     let rec visit loop (s : statement) =
@@ -118,6 +147,13 @@ let project (c : crate) =
           issue "seal"
       | Assign (p, Use (x, _)) -> put p (arg x)
       | Assign (p, RvRef (q, _, _)) -> put p (get q)
+      | Assign (p, Aggregate (AggregatedAdt (t, Some tag, None), xs))
+        when recovery && type_path c t.id = "core::option::Option" ->
+          put p
+            (match (VariantId.to_int tag, List.map arg xs) with
+            | 1, [ Payload ] -> Success
+            | 0, [] -> Exhausted
+            | _ -> invalid "report payload")
       | Assign (p, Aggregate (AggregatedAdt (t, None, None), xs)) ->
           let vs = List.map arg xs in
           put p
@@ -137,6 +173,7 @@ let project (c : crate) =
       | Assert ({ cond; expected = true; _ }, _, _) ->
           issue
             (match arg cond with
+            | Allowed -> "panicUnless"
             | Positive N -> "positiveWorkers"
             | Positive K -> "positiveCapacity"
             | _ -> invalid "assert")
@@ -163,6 +200,40 @@ let project (c : crate) =
           in
           let v =
             match List.map arg args with
+            | [ RawJobs ] when recovery && own "distinct" ->
+                event "distinct" Jobs
+            | [] when recovery && ext "std::collections::hash::set::new" ->
+                event "seen" Seen
+            | [ Seen; Key ]
+              when recovery && ext "std::collections::hash::set::insert" ->
+                event "insertId" Fresh
+            | [ Item ] when recovery && own "recover" ->
+                event "recover" ResultItem
+            | [ First; Budget ] when recovery && ext "core::ops::range::new" ->
+                event "inclusive" Inclusive
+            | [ Inclusive ] when ext "core::iter::traits::collect::into_iter" ->
+                Iterator Attempt
+            | [ Iterator Attempt ] when ext "core::iter::range::next" ->
+                event "attempt" (SomeOf Attempt)
+            | [
+             Capture (key, (([ Item; Attempt ] | [ Attempt; Item ]) as captures));
+            ]
+              when recovery && ext "std::thread::functions::spawn" ->
+                let ops =
+                  lower
+                    (closure c "call_once" key)
+                    [ Product captures; unit_value ]
+                    Payload
+                in
+                if ops <> [ "process"; "panicUnless" ] then
+                  invalid "attempt closure";
+                issue "spawn";
+                List.iter issue ops;
+                Child
+            | [ Item; Attempt ] when recovery && id = process.def_id ->
+                event "process" (Product [ Allowed; Payload ])
+            | [ Child ] when ext "std::thread::join_handle::join" ->
+                event "join" Joined
             | [] when ext (deque ^ "new") -> event "queue" Queue
             | [] when ext (vec ^ "new") -> event "vector" Vector
             | [ Product [ Queue; Bit false; Vector ] ] when ext (mutex ^ "new")
@@ -221,7 +292,8 @@ let project (c : crate) =
                 event "dequeue" (SomeOf Item)
             | [ Cv ] when ext (cv ^ "notify_all") ->
                 event "broadcast" unit_value
-            | [ Item ] when id = process.def_id -> event "process" ResultItem
+            | [ Item ] when (not recovery) && id = process.def_id ->
+                event "process" ResultItem
             | [ Vector; ResultItem ] when ext (vec ^ "push") ->
                 event "complete" unit_value
             | _ -> invalid ("unexpected call or arguments: " ^ name)
@@ -241,12 +313,41 @@ let project (c : crate) =
           issue "loopEnd"
       | Switch
           ( {
+              scrutinee = SwitchDiscriminant p;
+              branches = [ ({ kind = CDiscriminant (_, tag); _ }, ok) ];
+              fallback = Some err;
+            },
+            bs )
+        when recovery && loop && get p = Joined -> (
+          if VariantId.to_int tag <> 0 || List.length bs <> 2 then
+            invalid "join result";
+          let arm id =
+            (List.nth bs (BranchId.to_int id)).statements
+            |> List.filter (fun (s : statement) ->
+                   match s.kind with
+                   | StorageLive _ | StorageDead _ | Borrowck _ -> false
+                   | _ -> true)
+          in
+          match (List.rev (arm ok), arm err) with
+          | { kind = Return; _ } :: rev, [] ->
+              let saved = Hashtbl.copy env in
+              List.iter (visit true) (List.rev rev);
+              if
+                Hashtbl.find_opt env LocalId.zero
+                <> Some (Product [ Item; Success; Attempt ])
+              then invalid "expected original job, joined value, attempt";
+              Hashtbl.clear env;
+              Hashtbl.iter (Hashtbl.replace env) saved;
+              issue "commitOnOk"
+          | _ -> invalid "join must return on success and retry on panic")
+      | Switch
+          ( {
               scrutinee = SwitchValue x;
               branches = [ ({ kind = CBool false; _ }, no) ];
               fallback = Some yes;
             },
             bs )
-        when arg x = Empty && List.length bs = 2 -> (
+        when List.length bs = 2 -> (
           (* Short-circuit AND: on nonempty queue return false immediately.
              The fall-through expression must be the open flag. *)
           let arm id =
@@ -256,8 +357,16 @@ let project (c : crate) =
                    | StorageLive _ | StorageDead _ | Borrowck _ -> None
                    | k -> Some k)
           in
-          match (arm no, arm yes) with
-          | ( [ Assign (p, Use (Constant { kind = CBool false; _ }, _)); Return ],
+          match (arg x, arm no, arm yes) with
+          | Fresh, [], _ when recovery && loop ->
+              issue "ifFresh";
+              List.iter (visit true)
+                (List.nth bs (BranchId.to_int yes)).statements;
+              issue "endIf"
+          | ( Empty,
+              [
+                Assign (p, Use (Constant { kind = CBool false; _ }, _)); Return;
+              ],
               [] )
             when local s.span p = LocalId.zero -> issue "whenEmpty"
           | _ -> invalid "short circuit")
@@ -293,7 +402,10 @@ let project (c : crate) =
           let k = local s.span p in
           (match Hashtbl.find_opt env k with
           | Some Guard -> issue "unlock"
-          | Some (Dead | Iterator _ | SomeOf Handle | Product _ | SharedArc)
+          | Some
+              ( Dead | Seen | Joined | Iterator _
+              | SomeOf Handle
+              | Product _ | SharedArc )
           | None -> ()
           | _ -> invalid "unexpected drop");
           Hashtbl.replace env k Dead
@@ -313,11 +425,13 @@ let project (c : crate) =
   let routines =
     [
       ( "parent",
-        lower root [ N; K; Jobs ] Vector,
-        "positiveWorkers positiveCapacity queue vector mutex condvar share \
-         vector loopStart workers someOrBreak clone spawn save again loopEnd \
-         loopStart jobs someOrBreak send again loopEnd close loopStart handles \
-         someOrBreak join unwrap again loopEnd unique unwrap report unwrap" );
+        lower root [ N; K; (if recovery then RawJobs else Jobs) ] Vector,
+        "positiveWorkers positiveCapacity "
+        ^ (if recovery then "distinct " else "")
+        ^ "queue vector mutex condvar share vector loopStart workers \
+           someOrBreak clone spawn save again loopEnd loopStart jobs \
+           someOrBreak send again loopEnd close loopStart handles someOrBreak \
+           join unwrap again loopEnd unique unwrap report unwrap" );
       ( "sender",
         lower (find c "send") [ shared; K; Item ] unit_value,
         "lock unwrap waitFull unwrap enqueue broadcast unlock" );
@@ -329,33 +443,68 @@ let project (c : crate) =
         "lock unwrap seal broadcast unlock" );
       ( "consumer",
         lower (find c "worker") [ SharedArc ] unit_value,
-        "loopStart receive someOrBreak process lock unwrap complete unlock \
-         again loopEnd" );
+        "loopStart receive someOrBreak "
+        ^ (if recovery then "recover" else "process")
+        ^ " lock unwrap complete unlock again loopEnd" );
     ]
+  in
+  let extension =
+    if recovery then
+      [
+        ( "admission",
+          lower (find c "distinct") [ Jobs ] Queue,
+          "seen queue loopStart jobs someOrBreak insertId ifFresh enqueue \
+           endIf again loopEnd" );
+        ( "attempts",
+          lower (find c "recover") [ Item ]
+            (Product [ Item; Exhausted; Budget ]),
+          "inclusive loopStart attempt someOrBreak spawn process panicUnless \
+           join commitOnOk again loopEnd" );
+      ]
+    else []
   in
   List.iter
     (fun (role, ops, expected) ->
       let flow = String.concat " " ops in
       if flow <> expected then
         reject root.item_meta.span (role ^ " protocol: " ^ flow))
-    routines;
+    (routines @ extension);
   let emit dir =
-    let ch = open_out (Filename.concat dir "StreamProgram.lean") in
+    let ch =
+      open_out
+        (Filename.concat dir
+           (if recovery then "RecoveryProgram.lean" else "StreamProgram.lean"))
+    in
     Fun.protect
       ~finally:(fun () -> close_out ch)
       (fun () ->
-        output_string ch
+        let namespace =
+          if recovery then "extracted_recovery" else "extracted_stream"
+        in
+        let imports = if recovery then "RecoveryIR" else "Monitor" in
+        Printf.fprintf ch
           "-- Generated by Aeneas -concurrent-pool\n\
            module\n\
-           public import Aeneas.Concurrent.Monitor\n\
+           public import Aeneas.Concurrent.%s\n\
            @[expose] public section\n\
            open Aeneas.Concurrent.Monitor\n\
-           namespace extracted_stream\n\
-           def program : Program where\n";
-        List.iter
-          (fun (role, ops, _) ->
-            Printf.fprintf ch "  %s := [.%s]\n" role (String.concat ", ." ops))
-          routines;
-        output_string ch "end extracted_stream\n")
+           namespace %s\n\
+           def %s : Program where\n"
+          imports namespace
+          (if recovery then "monitor" else "program");
+        let fields =
+          List.iter (fun (role, ops, _) ->
+              Printf.fprintf ch "  %s := [.%s]\n" role (String.concat ", ." ops))
+        in
+        fields routines;
+        if recovery then (
+          output_string ch
+            "def program : Aeneas.Concurrent.Recovery.Program where\n\
+            \  monitor := monitor\n";
+          fields extension);
+        Printf.fprintf ch "end %s\n" namespace)
   in
-  (core ~name:"stream_process" ~fn:"process" c process, emit)
+  ( core
+      ~name:(if recovery then "recovery_process" else "stream_process")
+      ~fn:"process" c process,
+    emit )
