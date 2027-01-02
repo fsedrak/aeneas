@@ -199,10 +199,45 @@ deadline.
 ballot, the real-time logical history and the corresponding worker-pool
 disk. The execution contract supplies accurate voter identity and timing,
 the actual RPC and persisted snapshot evidence, and faithful recording of
-the first delivered response. The Rust CLI's text parsing and address
-selection are tested at the process boundary. Lean takes typed exchange
-outcomes as inputs. Diagnostic status and eventual execution of external
-worker effects are outside this client theorem.
+the first delivered response. Diagnostic status and eventual
+execution of external worker effects are outside this client theorem.
+
+### Client command and response parsing
+
+Both client paths use [cli.rs](cli.rs). Aeneas translates the byte parsers
+to [Cli](../../backends/lean/Aeneas/Concurrent/Cli.lean).
+[CliProof](../../backends/lean/Aeneas/Concurrent/CliProof.lean) proves
+`request_eq` and `response_eq` for arbitrary byte slices, including rejection.
+The reference grammar consumes literal prefixes and accumulates decimal
+digits using natural numbers. It checks the bounds before narrowing.
+
+* `status` takes one endpoint. `get` takes an endpoint and key. `submit`
+  also takes a value. The two `retry-` commands take a peer group instead
+  of one endpoint. Key and value are decimal u32 tokens. Leading zeros and
+  one initial plus sign are allowed.
+* Replies are limited to 256 bytes, with single ASCII spaces and exactly
+  one final LF. A data reply is `OK key value generation true` or the same
+  line ending in `false`. All three numbers must be unsigned decimal u32
+  digits and the key must match. Only reads accept `ABSENT`.
+* `NO_QUORUM` ends a one-shot data command with exit code 3. Invalid data
+  produces an error without printing the received bytes. Either outcome
+  leaves a retrying call pending. Status accepts `leader` or `follower`
+  followed by three decimal u64 fields. The accepted ballot cannot exceed
+  the promised ballot and the log can contain at most 65,536 entries.
+
+`request_roundtrip` composes parsing with the extracted nine-byte encoder
+and decoder. `single_eq` relates one exchange to the grammar. `parsed_eq`
+lifts that result to the retry interface for arbitrary transport state and
+response buffers, including I/O failure. `cli_end_to_end` proves that a
+valid retry command returns the logical history's answer and the same view
+of the durable worker model under the execution and progress assumptions
+above. A correctly formatted reply alone cannot establish a quorum.
+
+Lean models the glue between extracted functions, including the mapping
+of parser results to retry outcomes. OS argument collection, endpoint
+parsing and routing, command dispatch, socket calls and printing remain
+process-level tests. The administrative commands `init`, `serve` and
+`worker` have separate argument handling.
 
 ### Byte codecs and RPCs
 
@@ -245,8 +280,8 @@ The distributed backend extracts the read loop and EOF gate into ReplicaProgram.
 [StreamProof](../../backends/lean/Aeneas/Concurrent/StreamProof.lean) proves
 bounded reassembly for arbitrary chunk boundaries, exact encoding, and
 necessary and sufficient byte layouts for successful parsing. Payload length
-is checked separately after decoding its header. Human-readable CLI replies
-and diagnostics are outside the binary proof.
+is checked separately after decoding its header. The separate CLI proof checks the text
+reply after reassembly.
 
 [Transport](../../backends/lean/Aeneas/Concurrent/Transport.lean) checks
 the inbound and outbound control paths and models all prefixes of the
@@ -344,7 +379,13 @@ retries, and has no compaction or membership changes.
 ## Checks
 
 Run `./check.sh` with the fork's built Aeneas executable, Charon and Lean
-toolchains. `--runtime-only` runs 18 Rust tests and 13 local process scenarios.
+toolchains. `--runtime-only` runs 21 Rust tests and 14 local process scenarios.
+The CLI loopback scenario checks exact request bytes, output and exit codes.
+Parser tests cover every truncation of representative rows, every opcode,
+numeric limits, malformed separators, wrong keys and trailing data.
+Twelve parser mutations change arity, retry selection, opcode, decimal
+arithmetic, overflow checks, key matching, allowed reply kinds, length,
+status order, newline handling and empty input.
 Four retry scenarios cover minority and total outages, competing calls
 across crashes before and after quorum choice, and malformed peer replies.
 The history checker uses one invocation interval per retrying process.

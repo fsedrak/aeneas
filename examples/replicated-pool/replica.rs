@@ -46,5 +46,6 @@ pub mod framing;
 pub mod wire;
 
 pub mod adapters;
+pub mod cli;
 pub mod port;
 pub mod retry;

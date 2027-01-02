@@ -15,7 +15,7 @@ if [[ ${1:-} != --proof-only ]]; then
     if [[ ${1:-} == --runtime-only ]]; then exit 0; fi
 fi
 cd ../../backends/lean
-lake build Aeneas.Concurrent.ClientRefinement --wfail
+lake build Aeneas.Concurrent.CliProof --wfail
 lake env lean -DwarningAsError=true ../../examples/replicated-pool/Examples.lean | tee "$tmp/audit"
 python3 - "$tmp/audit" <<'AUDIT'
 from pathlib import Path
@@ -23,7 +23,7 @@ import re
 import sys
 audit = Path(sys.argv[1]).read_text()
 deps = re.findall(r"depends on axioms: \[([^\]]*)\]", audit)
-if len(deps) + audit.count("does not depend on any axioms") != 135 or any(
+if len(deps) + audit.count("does not depend on any axioms") != 154 or any(
     set(d.split(", ")) - {"propext", "Classical.choice", "Quot.sound"} for d in deps
 ):
     raise SystemExit("missing audit or unexpected proof dependency")

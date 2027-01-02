@@ -3,7 +3,7 @@
 use crate::durable::{self, Record};
 use crate::port::{receive, transmit};
 use crate::storage::{read_terms, Store, ENTRY, MAX};
-use crate::{adapters, framing, retry, wire};
+use crate::{adapters, cli, framing, retry, wire};
 use crate::{prefer, quorum, vote};
 use std::{
     collections::BTreeMap,
@@ -411,15 +411,11 @@ fn group(s: &str) -> Peers {
     assert!(p.iter().all(|a| a.port() != 0 && !a.ip().is_unspecified()));
     p
 }
-fn client_rpc(addr: SocketAddr, packet: &[u8]) -> io::Result<String> {
+fn client_rpc(addr: SocketAddr, op: u8, key: u32, value: u32) -> io::Result<cli::Response> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     timeout(&s, Duration::from_secs(5))?;
-    transmit(&mut s, packet)?;
-    let out = String::from_utf8(receive(&mut s, 256)?).map_err(|_| invalid())?;
-    if !out.ends_with('\n') || out.lines().count() != 1 {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(out)
+    transmit(&mut s, &wire::client(op, key, value))?;
+    cli::response(&receive(&mut s, 256)?, op, key).ok_or_else(invalid)
 }
 
 struct Routes(Peers);
@@ -428,70 +424,71 @@ impl retry::Exchange for Routes {
         if peer == 2 {
             thread::sleep(Duration::from_millis(60));
         }
-        let op = if submit.is_some() { SUBMIT } else { GET };
-        let bytes = wire::client(op, key, submit.unwrap_or(0));
-        let Ok(out) = client_rpc(self.0[peer as usize], &bytes) else {
-            return retry::Reply::Pending;
-        };
-        if out == "ABSENT\n" {
-            return retry::Reply::Absent;
+        let (op, id, v) = cli::fields(key, submit);
+        match client_rpc(self.0[peer as usize], op, id, v) {
+            Ok(cli::Response::Found(i, x, t, d)) => retry::Reply::Found(i, x, t, d),
+            Ok(cli::Response::Absent) => retry::Reply::Absent,
+            _ => retry::Reply::Pending,
         }
-        let mut fields = out.trim_end_matches('\n').split(' ');
-        if let (Some("OK"), Some(i), Some(v), Some(t), Some(done), None) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) {
-            if let (Ok(id), Ok(val), Ok(token), Ok(flag)) =
-                (i.parse(), v.parse(), t.parse(), done.parse())
-            {
-                return retry::Reply::Found(id, val, token, flag);
-            }
-        }
-        retry::Reply::Pending
     }
+}
+
+fn usage() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "see examples/replicated-pool/README.md",
+    )
+}
+
+fn run_client(endpoint: &str, req: cli::Request) -> io::Result<()> {
+    let (again, key, submit) = match req {
+        cli::Request::Get(r, k) => (r, k, None),
+        cli::Request::Submit(r, k, v) => (r, k, Some(v)),
+        cli::Request::Status => (false, 0, None),
+    };
+    if again {
+        let peers: Peers = endpoint
+            .split(',')
+            .map(str::parse::<SocketAddr>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| usage())?
+            .try_into()
+            .map_err(|_| usage())?;
+        if peers
+            .iter()
+            .enumerate()
+            .any(|(i, a)| a.port() == 0 || a.ip().is_unspecified() || peers[..i].contains(a))
+        {
+            return Err(usage());
+        }
+        match retry::run(&mut Routes(peers), key, submit) {
+            retry::Output::Stored(id, v) => println!("STORED {id} {v}"),
+            retry::Output::Absent => println!("ABSENT"),
+            retry::Output::Row(id, v, t, d) => println!("OK {id} {v} {t} {d}"),
+        }
+        return Ok(());
+    }
+    let (op, id, v) = match req {
+        cli::Request::Status => (STATUS, 0, 0),
+        _ => cli::fields(key, submit),
+    };
+    match client_rpc(endpoint.parse().map_err(|_| usage())?, op, id, v)? {
+        cli::Response::Found(i, x, t, d) => println!("OK {i} {x} {t} {d}"),
+        cli::Response::Absent => println!("ABSENT"),
+        cli::Response::NoQuorum => {
+            println!("NO_QUORUM");
+            std::process::exit(3)
+        }
+        cli::Response::Status(leader, h, l, n) => {
+            println!("{} {h} {l} {n}", if leader { "leader" } else { "follower" })
+        }
+    }
+    Ok(())
 }
 
 pub fn start() -> io::Result<()> {
     let a: Vec<_> = env::args().collect();
     match a.get(1).map(String::as_str) {
-        Some("retry-get" | "retry-submit") => {
-            let write = a[1] == "retry-submit";
-            assert_eq!(a.len(), if write { 5 } else { 4 });
-            let key = a[3].parse().unwrap();
-            let value = write.then(|| a[4].parse().unwrap());
-            match retry::run(&mut Routes(group(&a[2])), key, value) {
-                retry::Output::Stored(id, v) => println!("STORED {id} {v}"),
-                retry::Output::Absent => println!("ABSENT"),
-                retry::Output::Row(id, v, t, d) => println!("OK {id} {v} {t} {d}"),
-            }
-            Ok(())
-        }
-        Some("status" | "get" | "submit") => {
-            let op = match a[1].as_str() {
-                "get" => GET,
-                "submit" => SUBMIT,
-                _ => STATUS,
-            };
-            assert_eq!(
-                a.len(),
-                match op {
-                    GET => 4,
-                    SUBMIT => 5,
-                    _ => 3,
-                }
-            );
-            let arg = |i: usize| a.get(i).map(|x| x.parse::<u32>().unwrap()).unwrap_or(0);
-            let out = client_rpc(a[2].parse().unwrap(), &wire::client(op, arg(3), arg(4)))?;
-            print!("{out}");
-            if out.starts_with("NO_QUORUM") {
-                std::process::exit(3);
-            }
-            Ok(())
-        }
         Some("worker") => {
             let peers = group(&a[3]);
             let socket = UdpSocket::bind(&a[2])?;
@@ -559,10 +556,11 @@ pub fn start() -> io::Result<()> {
                 timeout: Duration::from_millis(650 + 300 * me as u64),
             })
         }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "see examples/replicated-pool/README.md",
-        )),
+        _ => {
+            let token = |i: usize| a.get(i).map(String::as_bytes).unwrap_or(&[]);
+            let req = cli::request(token(1), a.len(), token(3), token(4)).ok_or_else(usage)?;
+            run_client(&a[2], req)
+        }
     }
 }
 

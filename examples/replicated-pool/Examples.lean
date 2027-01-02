@@ -1,4 +1,4 @@
-import Aeneas.Concurrent.ClientRefinement
+import Aeneas.Concurrent.CliProof
 open Aeneas.Std Aeneas.Concurrent.Replica
 
 def first : State Entry := promise (promise {} .a 3#u64) .b 3#u64
@@ -461,3 +461,47 @@ end RetryExamples
 #print axioms Client.Retry.model_answer
 #print axioms Client.Retry.safety
 #print axioms Client.Retry.client_end_to_end
+
+open Client.CLI
+
+private def token (s : String) (h : (ascii s).length ≤ 256) : Bytes :=
+  Slice.from (ascii s) (le_trans h (by agrind))
+
+example : cli.request (token "retry-submit" (by decide)) 5#usize
+    (token "+007" (by decide)) (token "42" (by decide)) =
+    .ok (some (.Submit true 7#u32 42#u32)) := by
+  rw [request_eq]
+  rfl
+
+example : cli.response (token "OK 7 42 2 true\n" (by decide)) 12#u8 7#u32 =
+    .ok (some (.Found 7#u32 42#u32 2#u32 true)) := by
+  rw [response_eq]
+  rfl
+
+example : cli.response (token "OK 8 42 2 true\n" (by decide)) 12#u8 7#u32 = .ok none := by
+  rw [response_eq]
+  rfl
+
+example : cli.response (token "ABSENT\n" (by decide)) 11#u8 7#u32 = .ok none := by
+  rw [response_eq]
+  rfl
+
+#print axioms Client.CLI.pop_eq
+#print axioms Client.CLI.strip_eq
+#print axioms Client.CLI.exact_eq
+#print axioms Client.CLI.digit_eq
+#print axioms Client.CLI.scan_eq
+#print axioms Client.CLI.num_eq
+#print axioms Client.CLI.small_eq
+#print axioms Client.CLI.flag_eq
+#print axioms Client.CLI.unsigned_eq
+#print axioms Client.CLI.argument_eq
+#print axioms Client.CLI.request_eq
+#print axioms Client.CLI.row_eq
+#print axioms Client.CLI.status_eq
+#print axioms Client.CLI.response_eq
+#print axioms Client.CLI.fields_eq
+#print axioms Client.CLI.request_roundtrip
+#print axioms Client.CLI.single_eq
+#print axioms Client.CLI.parsed_eq
+#print axioms Client.CLI.cli_end_to_end

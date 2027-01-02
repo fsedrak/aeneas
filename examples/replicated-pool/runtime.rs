@@ -468,3 +468,142 @@ mod retry_cases {
         }
     }
 }
+
+#[test]
+fn client_arguments() {
+    use cli::{request, Request::*};
+    assert!(matches!(request(b"status", 3, b"", b""), Some(Status)));
+    for (word, r) in [("get", false), ("retry-get", true)] {
+        for k in [0, 1, 42, u32::MAX] {
+            let id = format!("+000{k}");
+            assert!(
+                matches!(request(word.as_bytes(),4,id.as_bytes(),b""),Some(Get(a,x)) if (a,x)==(r,k))
+            );
+            let write = if r { "retry-submit" } else { "submit" };
+            assert!(
+                matches!(request(write.as_bytes(),5,id.as_bytes(),b"4294967295"),Some(Submit(a,x,u32::MAX)) if (a,x)==(r,k))
+            );
+        }
+    }
+    for word in [
+        "get",
+        "retry-get",
+        "submit",
+        "retry-submit",
+        "status",
+        "GET",
+        "get ",
+        "",
+        "submitx",
+    ] {
+        for n in 0..8 {
+            let expected = match word {
+                "get" | "retry-get" => 4,
+                "submit" | "retry-submit" => 5,
+                "status" => 3,
+                _ => 99,
+            };
+            assert_eq!(
+                request(word.as_bytes(), n, b"1", b"2").is_some(),
+                n == expected
+            );
+        }
+    }
+    for bad in [
+        "",
+        "+",
+        "++1",
+        "-1",
+        "1 ",
+        " 1",
+        "0x1",
+        "1_2",
+        "1\0",
+        "2\n",
+        "９",
+        "4294967296",
+        "18446744073709551616",
+    ] {
+        assert!(request(b"get", 4, bad.as_bytes(), b"").is_none());
+        assert!(request(b"retry-submit", 5, b"1", bad.as_bytes()).is_none());
+    }
+}
+
+#[test]
+fn client_rows() {
+    use cli::{response, Response::*};
+    for op in [11, 12] {
+        for k in [0, 1, 256, u32::MAX] {
+            for v in [0, 42, u32::MAX] {
+                for d in [true, false] {
+                    let line = format!("OK {k} {v} 4294967295 {d}\n");
+                    let s = line.as_bytes();
+                    assert!(
+                        matches!(response(s,op,k),Some(Found(x,y,u32::MAX,z)) if (x,y,z)==(k,v,d))
+                    );
+                    assert!(response(s, op, !k).is_none());
+                    for i in 0..s.len() {
+                        assert!(response(&s[..i], op, k).is_none());
+                    }
+                }
+            }
+        }
+        assert!(matches!(response(b"NO_QUORUM\n", op, 1), Some(NoQuorum)));
+        for bad in [
+            "OK 1 2 3 true\r\n",
+            "OK 1 2 3 true\n\n",
+            "OK 1 2 3 true\nABSENT\n",
+            "OK 1 2 3 True\n",
+            "OK 1 2 3 0\n",
+            "OK 1 2 3 true \n",
+            "OK 1  2 3 false\n",
+            "OK 1 +2 3 false\n",
+            "OK 1 4294967296 0 true\n",
+            "OK 1 2 4294967296 true\n",
+            "OK 1 2 3\ttrue\n",
+            "NO_QUORUM!\n",
+        ] {
+            assert!(response(bad.as_bytes(), op, 1).is_none(), "{bad:?}");
+        }
+    }
+    for op in 0..=255 {
+        assert_eq!(
+            matches!(response(b"ABSENT\n", op, 1), Some(Absent)),
+            op == 12
+        );
+        assert_eq!(
+            response(b"OK 1 2 3 true\n", op, 1).is_some(),
+            op == 11 || op == 12
+        );
+    }
+    for n in [256, 257] {
+        let line = format!("OK {}1 2 3 true\n", "0".repeat(n - 14));
+        assert_eq!(line.len(), n);
+        assert_eq!(response(line.as_bytes(), 12, 1).is_some(), n == 256);
+    }
+}
+
+#[test]
+fn client_status() {
+    use cli::{response, Response::Status};
+    assert!(matches!(
+        response(b"leader 18446744073709551615 1 65536\n", 10, 0),
+        Some(Status(true, u64::MAX, 1, 65536))
+    ));
+    assert!(matches!(
+        response(b"follower 0 0 0\n", 10, 0),
+        Some(Status(false, 0, 0, 0))
+    ));
+    for bad in [
+        "leader 1 2 0\n",
+        "follower 1 1 65537\n",
+        "leader 18446744073709551616 0 0\n",
+        "leader 0 0 0\n!",
+        "leader 0 0 0",
+        "candidate 1 0 0\n",
+        "NO_QUORUM\n",
+        "ABSENT\n",
+    ] {
+        assert!(response(bad.as_bytes(), 10, 0).is_none());
+    }
+}

@@ -463,3 +463,37 @@ for case in ("retry_outage","retry_local","retry_chosen","retry_bad_peer","cross
             print("passed",case)
         finally:
             c.close()
+
+def cli_cases():
+    import struct
+    with socket.socket() as server:
+        server.bind(("127.0.0.1",0))
+        endpoint = "%s:%s" % server.getsockname()
+        server.listen()
+        server.settimeout(5)
+        for args, fields, line, code in [
+            (["status"],(10,0,0),b"leader 2 1 0\n",0),
+            (["submit","+0001","4294967295"],(11,1,2**32-1),b"OK 1 7 9 true\n",0),
+            (["get","1"],(12,1,0),b"ABSENT\n",0),
+            (["submit","1","2"],(11,1,2),b"NO_QUORUM\n",3),
+            (["submit","1","2"],(11,1,2),b"ABSENT\n",1),
+            (["get","1"],(12,1,0),b"OK 2 7 9 true\n",1),
+            (["get","1"],(12,1,0),b"OK 1 7 9 true\nmore\n",1),
+            (["status"],(10,0,0),b"leader 2 3 0\n",1),
+            (["get","1"],(12,1,0),b"\xff\n",1),
+        ]:
+            with subprocess.Popen([BIN,args[0],endpoint,*args[1:]],
+                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE) as p:
+                with server.accept()[0] as conn:
+                    conn.settimeout(3)
+                    assert conn.makefile("rb").read(9)==struct.pack(">BII",*fields)
+                    conn.sendall(line)
+                out,err=p.communicate(timeout=6)
+                assert (p.returncode,out)==(code,line if code!=1 else b""),(args,out,err)
+        for args in [[],["status"],["submit",endpoint,"1"],["get",endpoint,"4294967296"],
+                     ["get","bad","0"],["retry-get",",".join([endpoint]*3),"2"]]:
+            p=subprocess.run([BIN,*args],capture_output=True,timeout=3)
+            assert p.returncode==1 and not p.stdout and b"InvalidInput" in p.stderr
+    print("passed cli_cases")
+
+cli_cases()
